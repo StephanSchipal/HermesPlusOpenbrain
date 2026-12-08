@@ -16,10 +16,13 @@ LINE_RE='^[0-9]+,[0-9]+,[0-9]+ [0-9a-f]{8}( (red|yellow|grey)=[a-z0-9_:.-]+(,[a-
 TOKEN_RE='^mgmcp_[0-9a-f]{64}$'
 NL=$'\n'
 
+# in_list KEY LIST: KEY is one of the comma-separated LIST
+in_list() { case ",$2," in *",$1,"*) return 0 ;; esac; return 1; }
+
 watch() {
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
   chmod 700 "$STATE_DIR" 2>/dev/null || true
-  exec 9>"$STATE_DIR/lock" 2>/dev/null || return 0
+  { exec 9>"$STATE_DIR/lock"; } 2>/dev/null || return 0
   flock -n 9 || return 0
 
   local token=""
@@ -30,9 +33,10 @@ watch() {
 
   # The token goes to curl through its config on stdin (-K -), never as an
   # argument. Never --compressed: the container's libbrotli is unpatched.
+  # -q first: never read ~/.curlrc; --proto =https: the token only over HTTPS.
   local out code line
   out=$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
-    | curl -sS --max-time 10 -K - -w '\n%{http_code}' -- "$PULSE_URL" 2>/dev/null) || return 0
+    | curl -q -sS --proto =https --max-time 10 -K - -w '\n%{http_code}' -- "$PULSE_URL" 2>/dev/null) || return 0
   code=${out##*"$NL"}
   line=${out%"$NL"*}
   line=${line%"$NL"}
@@ -55,18 +59,26 @@ watch() {
     done < "$state"
   fi
 
-  local message="" key fresh=""
-  if [ "$red" = "$last" ]; then   # confirmed: the same red set twice in a row
-    for key in ${red//,/ }; do
-      case ",$reported," in *",$key,"*) ;; *) fresh=1 ;; esac
-    done
-    if [ -n "$fresh" ]; then
-      message="MyGuide 🔴 rot: ${red//,/, } ($n_red rot, $n_yellow gelb"
-      [ "$n_grey" -gt 0 ] && message="$message, $n_grey grau"
-      message="$message)$NL$HEALTH_URL"
+  local message="" key kept="" fresh=""
+  # A tile is confirmed when it is red on this reading and the previous one.
+  # A reported tile stays reported until it was not red on two readings in a row.
+  for key in ${reported//,/ }; do
+    if in_list "$key" "$red" || in_list "$key" "$last"; then
+      kept="${kept:+$kept,}$key"
     fi
-    reported=$red
+  done
+  for key in ${red//,/ }; do
+    if in_list "$key" "$last" && ! in_list "$key" "$kept"; then
+      fresh=1
+      kept="${kept:+$kept,}$key"
+    fi
+  done
+  if [ -n "$fresh" ]; then
+    message="MyGuide 🔴 rot: ${red//,/, } ($n_red rot, $n_yellow gelb"
+    [ "$n_grey" -gt 0 ] && message="$message, $n_grey grau"
+    message="$message)$NL$HEALTH_URL"
   fi
+  reported=$kept
 
   # The state first: a message whose state was not saved would repeat every minute.
   printf 'last=%s\nreported=%s\n' "$red" "$reported" > "$state.tmp.$$" 2>/dev/null \

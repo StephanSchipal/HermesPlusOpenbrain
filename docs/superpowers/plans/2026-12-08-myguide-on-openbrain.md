@@ -50,6 +50,7 @@ trap 'rm -rf "$TMP"' EXIT
 STUB="$TMP"
 export STUB
 mkdir -p "$TMP/bin" "$TMP/secrets"
+REAL_MV=$(command -v mv)
 
 # stub curl: records its arguments and stdin, prints the canned body, then the
 # HTTP code after a newline (what `-w '\n%{http_code}'` does); fails like a timeout on request
@@ -61,13 +62,20 @@ cat > "$STUB/curl.stdin"
 cat "$STUB/body"
 printf '\n%s' "$(cat "$STUB/code")"
 STUBEOF
-# stub flock: "held" while $STUB/flock.held exists
+# stub flock: records its arguments; "held" while $STUB/flock.held exists
 cat > "$TMP/bin/flock" <<'STUBEOF'
 #!/bin/sh
+printf '%s\n' "$*" >> "$STUB/flock.args"
 [ -f "$STUB/flock.held" ] && exit 1
 exit 0
 STUBEOF
-chmod +x "$TMP/bin/curl" "$TMP/bin/flock"
+# stub mv: fails while $STUB/mv.fail exists, else the real one
+cat > "$TMP/bin/mv" <<STUBEOF
+#!/bin/sh
+[ -f "\$STUB/mv.fail" ] && exit 1
+exec $REAL_MV "\$@"
+STUBEOF
+chmod +x "$TMP/bin/curl" "$TMP/bin/flock" "$TMP/bin/mv"
 
 TOKEN="mgmcp_$(printf '%064d' 0 | tr 0 a)"
 printf '%s\n' "$TOKEN" > "$TMP/secrets/token"
@@ -86,7 +94,9 @@ fail() { echo "FAIL: $*"; exit 1; }
 # poll CODE BODY: one run with that answer; OUT = its stdout. An empty BODY is an empty body.
 poll() {
   printf '%s' "$1" > "$TMP/code"
-  if [ -n "$2" ]; then printf '%s\n' "$2" > "$TMP/body"; else : > "$TMP/body"; fi
+  if [ -z "$2" ]; then : > "$TMP/body"
+  elif [ -n "${RAW:-}" ]; then printf '%s' "$2" > "$TMP/body"
+  else printf '%s\n' "$2" > "$TMP/body"; fi
   set +e
   OUT=$($WATCH)
   RC=$?
@@ -131,6 +141,17 @@ silent 200 "$GREEN"
 silent 200 "$R1"
 silent 200 "$R1"
 
+# a tile that flaps beside one that stays red: the steady one is reported once
+rm -rf "$TMP/state"
+A='1,3,0 1a2b3c4d red=overpass yellow=feedback,openrouter,testing'
+B='2,3,0 5e6f7a8b red=overpass,probe:myguide-web yellow=feedback,openrouter,testing'
+silent 200 "$A"
+warns "MyGuide 🔴 rot: overpass, probe:myguide-web (2 rot, 3 gelb)${NL}https://health.example/" 200 "$B"
+silent 200 "$A"
+silent 200 "$B"
+silent 200 "$A"
+silent 200 "$B"
+
 # grey tiles are counted only when there are some
 rm -rf "$TMP/state"
 G='1,0,2 8c9d0e1f red=overpass grey=probe:myguide-web,search'
@@ -155,7 +176,10 @@ cmp -s "$STATE" "$TMP/state.before" || fail "a failed reading changed the state"
 
 # the token: never an argument, only in curl's stdin config; never --compressed
 grep -q -- "$TOKEN" "$TMP/curl.args" && fail "token in curl's arguments"
-grep -q -- "Authorization: Bearer $TOKEN" "$TMP/curl.stdin" || fail "token not in curl's stdin config"
+grep -qx "header = \"Authorization: Bearer $TOKEN\"" "$TMP/curl.stdin" || fail "token config line not exact"
+case $(head -1 "$TMP/curl.args") in "-q "*) ;; *) fail "curl's first argument is not -q" ;; esac
+grep -q -- '--proto =https' "$TMP/curl.args" || fail "no --proto =https"
+grep -q -- '-K -' "$TMP/curl.args" || fail "no -K -"
 grep -q -- '--compressed' "$TMP/curl.args" && fail "--compressed used"
 grep -q -- '--max-time 10' "$TMP/curl.args" || fail "no --max-time 10"
 grep -q -- 'https://pulse.example/pulse' "$TMP/curl.args" || fail "pulse URL not requested"
@@ -169,11 +193,45 @@ silent 200 "$R2"
 [ "$(calls)" = "$n" ] || fail "curl called without a valid token"
 mv "$TMP/secrets/token.off" "$TMP/secrets/token"
 
+# a token file with CRLF, or without a trailing newline, still works
+for fmt in '%s\r\n' '%s'; do
+  n=$(calls)
+  rm -f "$TMP/curl.stdin"
+  printf "$fmt" "$TOKEN" > "$TMP/secrets/token"
+  silent 200 "$R1"
+  [ "$(calls)" = "$((n + 1))" ] || fail "curl not called with token format '$fmt'"
+  grep -qx "header = \"Authorization: Bearer $TOKEN\"" "$TMP/curl.stdin" || fail "config line not exact for token format '$fmt'"
+done
+printf '%s\n' "$TOKEN" > "$TMP/secrets/token"
+n=$(calls)
+
 # a held lock: silent, curl not called
 touch "$TMP/flock.held"
 silent 200 "$R2"
 [ "$(calls)" = "$n" ] || fail "curl called while the lock was held"
 rm -f "$TMP/flock.held"
+
+grep -qx -- '-n 9' "$TMP/flock.args" || fail "flock not called with -n 9"
+
+# state first: a failed state write means no message, no leftovers
+rm -rf "$TMP/state"
+silent 200 "$R1"
+touch "$TMP/mv.fail"
+silent 200 "$R1"
+rm -f "$TMP/mv.fail"
+ls "$TMP/state" | grep -q '^state\.tmp\.' && fail "state.tmp left behind after a failed mv"
+warns "$W1" 200 "$R1"
+
+# an unusable state dir: silent, exit 0
+OUT=$(MYGUIDE_WATCH_STATE_DIR="$TMP/secrets/token/x" $WATCH) || fail "exit code for an unusable state dir"
+[ -z "$OUT" ] || fail "output for an unusable state dir: $OUT"
+
+# a body without its trailing newline is still a reading
+rm -rf "$TMP/state"
+RAW=1 silent 200 "$R1"
+RAW=1 warns "$W1" 200 "$R1"
+
+[ -z "$(find "$TMP/state" -name 'state.tmp.*')" ] || fail "state.tmp left under the state dir"
 
 echo "PASS: myguide-watch"
 ```
@@ -206,10 +264,13 @@ LINE_RE='^[0-9]+,[0-9]+,[0-9]+ [0-9a-f]{8}( (red|yellow|grey)=[a-z0-9_:.-]+(,[a-
 TOKEN_RE='^mgmcp_[0-9a-f]{64}$'
 NL=$'\n'
 
+# in_list KEY LIST: KEY is one of the comma-separated LIST
+in_list() { case ",$2," in *",$1,"*) return 0 ;; esac; return 1; }
+
 watch() {
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
   chmod 700 "$STATE_DIR" 2>/dev/null || true
-  exec 9>"$STATE_DIR/lock" 2>/dev/null || return 0
+  { exec 9>"$STATE_DIR/lock"; } 2>/dev/null || return 0
   flock -n 9 || return 0
 
   local token=""
@@ -220,9 +281,10 @@ watch() {
 
   # The token goes to curl through its config on stdin (-K -), never as an
   # argument. Never --compressed: the container's libbrotli is unpatched.
+  # -q first: never read ~/.curlrc; --proto =https: the token only over HTTPS.
   local out code line
   out=$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
-    | curl -sS --max-time 10 -K - -w '\n%{http_code}' -- "$PULSE_URL" 2>/dev/null) || return 0
+    | curl -q -sS --proto =https --max-time 10 -K - -w '\n%{http_code}' -- "$PULSE_URL" 2>/dev/null) || return 0
   code=${out##*"$NL"}
   line=${out%"$NL"*}
   line=${line%"$NL"}
@@ -245,18 +307,26 @@ watch() {
     done < "$state"
   fi
 
-  local message="" key fresh=""
-  if [ "$red" = "$last" ]; then   # confirmed: the same red set twice in a row
-    for key in ${red//,/ }; do
-      case ",$reported," in *",$key,"*) ;; *) fresh=1 ;; esac
-    done
-    if [ -n "$fresh" ]; then
-      message="MyGuide 🔴 rot: ${red//,/, } ($n_red rot, $n_yellow gelb"
-      [ "$n_grey" -gt 0 ] && message="$message, $n_grey grau"
-      message="$message)$NL$HEALTH_URL"
+  local message="" key kept="" fresh=""
+  # A tile is confirmed when it is red on this reading and the previous one.
+  # A reported tile stays reported until it was not red on two readings in a row.
+  for key in ${reported//,/ }; do
+    if in_list "$key" "$red" || in_list "$key" "$last"; then
+      kept="${kept:+$kept,}$key"
     fi
-    reported=$red
+  done
+  for key in ${red//,/ }; do
+    if in_list "$key" "$last" && ! in_list "$key" "$kept"; then
+      fresh=1
+      kept="${kept:+$kept,}$key"
+    fi
+  done
+  if [ -n "$fresh" ]; then
+    message="MyGuide 🔴 rot: ${red//,/, } ($n_red rot, $n_yellow gelb"
+    [ "$n_grey" -gt 0 ] && message="$message, $n_grey grau"
+    message="$message)$NL$HEALTH_URL"
   fi
+  reported=$kept
 
   # The state first: a message whose state was not saved would repeat every minute.
   printf 'last=%s\nreported=%s\n' "$red" "$reported" > "$state.tmp.$$" 2>/dev/null \

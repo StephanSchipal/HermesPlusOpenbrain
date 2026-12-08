@@ -88,23 +88,27 @@ Each run:
    finds it held ends silently.
 2. **Token:** the first line of the token file, which must match `^mgmcp_[0-9a-f]{64}$`; missing or malformed → end
    silently.
-3. **Read:** one `curl -sS --max-time 10` GET with the header passed through curl's config on stdin (`-K -`), so the
-   token is never in a process argument; never `--compressed` (the container's Debian libbrotli 1.1.0-2+b7 is unpatched against
+3. **Read:** one `curl -q -sS --proto =https --max-time 10` GET with the header passed through curl's config on stdin (`-K -`), so the
+   token is never in a process argument; `-q` (first argument) so `~/.curlrc` is never read, `--proto =https` so the token
+   only travels over HTTPS; never `--compressed` (the container's Debian libbrotli 1.1.0-2+b7 is unpatched against
    CVE-2026-111497). Only HTTP 200 with ONE line matching
    `^[0-9]+,[0-9]+,[0-9]+ [0-9a-f]{8}( (red|yellow|grey)=[a-z0-9_:.-]+(,[a-z0-9_:.-]+)*)*$` is a **reading**; anything
    else (401, `502 error <code>`, a timeout, another shape) → end silently with the state untouched (Stephan chose no
    "watcher blind" message).
 4. **The red set** `R` = the keys after `red=` (empty when there is none), as the API sorts them.
-5. **Confirm, then report.** The state file holds two lines: `last=<R of the previous reading>` and
-   `reported=<the confirmed red set last acted on>`. A reading is *confirmed* when `R` equals `last`. On a confirmed
-   reading: `new` = the keys of `R` not in `reported`; if `new` is not empty, print the warning; then
-   `reported = R` (so a smaller red set, and an empty one, update it silently). An unconfirmed reading changes only
-   `last`. The state file is written through a temp file and `mv`.
+5. **Confirm per tile, then report.** The state file holds two lines: `last=<R of the previous reading>` and
+   `reported=<the red keys already reported>`. A key of `R` is *confirmed* when it is also in `last`. A key of
+   `reported` is *kept* while it is in `R` or in `last` (it leaves only after two readings in a row without it).
+   If a confirmed key is not kept, print the warning (it lists ALL keys of `R`); then `reported` = the kept keys plus
+   those confirmed keys, and `last` = `R`. The state file is written through a temp file and `mv`, before anything
+   is printed.
 6. Exit `0` always (a crash is still `--failure-deliver local`).
 
-Consequences: a tile red on two readings in a row is reported within about 2 minutes; a flap (red, green, red) is
-not reported twice; a second tile turning red is a new message; once nothing is red on two readings, the next red is
-reported again; failed readings are skipped (two readings "in a row" means two successful ones).
+Consequences: a tile red on two readings in a row is reported within about 2 minutes, even while another tile
+flaps; a flap of an already reported tile (red, green, red) is not reported again; a second tile turning red is a
+new message; a reported tile is forgotten after two readings in a row without it, so a slow flap (red 2 readings,
+green 2) is reported again each time (accepted for now); failed readings are skipped (two readings "in a row" means
+two successful ones).
 
 **The message** (stdout, two lines):
 
@@ -189,6 +193,10 @@ prints a canned body and HTTP code from files and records its arguments and stdi
 - token file missing or malformed → silent, curl never called;
 - the token never appears in curl's arguments; it does appear in the stdin config; no `--compressed`;
 - a held lock → silent;
+- a tile that flaps beside one that stays red: the steady one is reported once, then silent;
+- a failed `mv` (state not saved) → silent, no `state.tmp.*` left; an unusable state directory → silent;
+- a token file with CRLF or without a trailing newline still reads the pulse; a body without a trailing newline too;
+- the flags are pinned: `-q` first, `--proto =https`, `-K -`, `--max-time 10`, `flock -n 9`, the exact stdin config line;
 - exit code 0 in every case.
 
 ## 7. Documentation
