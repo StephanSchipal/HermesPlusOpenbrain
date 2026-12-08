@@ -515,9 +515,27 @@ directory, outside anything `HermesPlusOpenbrain` deploys or owns.
 
 ## Related: MyGuide on the WhatsApp bot
 
-Since 2026-12-08 the `openbrain` WhatsApp bot also reads MyGuide's operations data (MyGuide's read-only MCP server,
-14 tools) and a no-agent cron job `myguide-watch` warns on WhatsApp when a MyGuide Health tile turns red. Details:
-[`CaptureBotDocu.md`](CaptureBotDocu.md), "MyGuide on the `openbrain` bot".
+Since 2026-12-08 the `openbrain` profile also works for MyGuide, Stephan's art and culture guide on the same VPS (a
+separate repository):
+
+- **Ask on WhatsApp** — the bot (and its Buzz agent `Hermes-openbrain`) reads MyGuide's operations data through
+  MyGuide's read-only MCP server `myguide` (`https://myguide-mcp.srv1608402.hstgr.cloud/mcp`, agent
+  `agent-openbrain`): 14 of its 16 tools, by an include list in Hermes' config. `search_logs` and `list_log_events`
+  stay off, because their rows carry request paths anyone can write and this bot can run shell commands. Example:
+  „Wie geht's MyGuide?“. Name the tool when the answer matters („Benutze get_costs: Was hat MyGuide gestern
+  gekostet?“): the bot sometimes answers without calling one.
+- **Red-tile warning** — the no-agent cron job `myguide-watch` (job `db617657c164`, every minute, agent
+  `agent-watch`) runs [`scripts/myguide-watch.sh`](scripts/myguide-watch.sh): it reads MyGuide's `GET /pulse` and sends
+  one WhatsApp message when a Health tile is red on two readings in a row, once per tile — silent otherwise (no
+  all-clear, no "watcher blind" message), no model, no cost. Tested by
+  [`scripts/tests/myguide-watch.test.sh`](scripts/tests/myguide-watch.test.sh).
+- **Checked 2026-12-08:** the bot reconnects by itself after a `myguide-mcp` recreate, and the include list survives
+  a container restart.
+- **Off:** `hermes -p openbrain cron pause db617657c164` (the watcher); `hermes -p openbrain mcp remove myguide` (the
+  tools). The tokens are made and removed only by Stephan on the VPS (`mcp-token.sh` in MyGuide's repo).
+
+Details: [`CaptureBotDocu.md`](CaptureBotDocu.md), "MyGuide on the `openbrain` bot"; spec and as built:
+[`docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md`](docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md).
 
 ## Related: Laptop-Dateizugriff via Tailscale
 
