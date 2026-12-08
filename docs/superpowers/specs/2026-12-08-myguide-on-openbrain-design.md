@@ -164,15 +164,15 @@ Tasks 3–7); the order and the rules:
    own `ruamel.yaml` (as `hermes`, atomic, the header template and the absence of any token asserted); any failure
    restores the backup. Nothing is live until the WhatsApp gateway and the openbrain Buzz agent restart.
 4. **Restart both clients**, check `mcp list`, the effective tools (14; the two log tools absent), Stephan's
-   WhatsApp tests (two positive, one negative: no log tool), MyGuide's audit rows by `agent-openbrain`.
+   WhatsApp tests (two positive; one that only asks the bot to list its MyGuide tools: 14, no log tool), MyGuide's audit rows by `agent-openbrain`.
 5. **The watcher:** the script installed; two manual runs as `hermes` in a separate state directory (so a tile red
    now still reaches WhatsApp), then removed; a one-off delivery test (`--repeat 1`) Stephan confirms; the real job
    (§3.1); proof = a state file rewritten within the last ~2 minutes.
 6. **Checks:** does the bot survive a `myguide-mcp` recreate (else: restart the clients after one, documented); a
    container restart with the include list checked before the gateway is back; "As built"; the MyGuide repo's docs.
 
-**Rollback:** `hermes -p openbrain cron remove <job id>`; the `config.yaml` backup back (or `mcp remove myguide`) and
-the two clients restarted; Stephan deletes the `.env` line and runs `mcp-token.sh remove agent-openbrain` /
+**Rollback:** `hermes -p openbrain cron remove <job id>`; `hermes -p openbrain mcp remove myguide` (not the backup: it would revert later config
+changes) and the two clients restarted; Stephan deletes the `.env` line and runs `mcp-token.sh remove agent-openbrain` /
 `agent-watch`; the token file and the state directory removed.
 
 ## 6. Tests
