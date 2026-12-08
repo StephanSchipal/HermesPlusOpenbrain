@@ -140,12 +140,14 @@ warns "MyGuide 🔴 rot: overpass (1 rot, 0 gelb, 2 grau)${NL}https://health.exa
 # anything but one good line with HTTP 200 is no reading: silent, state unchanged
 cp "$STATE" "$TMP/state.before"
 silent 401 ''
+silent 401 "$R2"
 silent 502 'error unreachable'
+silent 502 "$R2"
 silent 200 ''
 silent 200 "$R2${NL}$R2"
-silent 200 '1,3 0a1b2c3d red=overpass'
-silent 200 '1,3,0 0a1b2c3d red=Overpass'
-silent 200 '1,3,0 0A1B2C3D red=overpass'
+silent 200 '2,3 4e5f6a7b red=embed,overpass'
+silent 200 '2,3,0 4e5f6a7b red=Embed,overpass'
+silent 200 '2,3,0 4E5F6A7B red=embed,overpass'
 touch "$TMP/curl.fail"
 silent 200 "$R2"
 rm -f "$TMP/curl.fail"
@@ -155,6 +157,7 @@ cmp -s "$STATE" "$TMP/state.before" || fail "a failed reading changed the state"
 grep -q -- "$TOKEN" "$TMP/curl.args" && fail "token in curl's arguments"
 grep -q -- "Authorization: Bearer $TOKEN" "$TMP/curl.stdin" || fail "token not in curl's stdin config"
 grep -q -- '--compressed' "$TMP/curl.args" && fail "--compressed used"
+grep -q -- '--max-time 10' "$TMP/curl.args" || fail "no --max-time 10"
 grep -q -- 'https://pulse.example/pulse' "$TMP/curl.args" || fail "pulse URL not requested"
 
 # no or a malformed token: silent, curl not called
