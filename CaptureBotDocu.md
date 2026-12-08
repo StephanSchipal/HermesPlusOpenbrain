@@ -41,7 +41,7 @@ new QR.
 |---|---|---|---|
 | `default` | `/opt/data` | Twilio voice, CLI, `laptop_fs` MCP, `openbrain` MCP (laptop/desktop/CLI recall), all skills, `voice-server-watchdog` cron. **No WhatsApp.** Its gateway is the host **multiplexer** (see below). | 8642 |
 | `master` | `/opt/data/profiles/master` | Future orchestrator/coordinator for specialist bots (none defined yet). Idle clone. Served by the multiplexer. | `8642/p/master/v1` |
-| `openbrain` | `/opt/data/profiles/openbrain` | **WhatsApp** (capture + recall + general chat), `openbrain` MCP only, all cloned skills, `weekly-whatsapp-session-reset-reminder` cron. **Standalone** gateway. | 8644 |
+| `openbrain` | `/opt/data/profiles/openbrain` | **WhatsApp** (capture + recall + general chat), `openbrain` and `myguide` MCPs, all cloned skills, `weekly-whatsapp-session-reset-reminder` cron, `myguide-watch` cron. **Standalone** gateway. | 8644 |
 
 All three: `anthropic/claude-sonnet-5-5` (all 7 profiles switched from
 `claude-sonnet-5` on 2026-09-30, same $2/$10 pricing; Hermes v0.21.5 has no
@@ -132,6 +132,31 @@ Full background: [`docs/hermes-update-v0.21.5.md`](docs/hermes-update-v0.21.5.md
   `voice-server-watchdog` cron does it within 5 min otherwise). Also re-check the
   container bridge IP against `/docker/traefik/dynamic/voice.yml` — it was
   `172.16.1.2` and unchanged, but verify.
+
+## MyGuide on the `openbrain` bot (since 2026-12-08)
+
+Spec: [`docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md`](docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md).
+
+- **MCP server `myguide`** — MyGuide's read-only MCP server
+  (`https://myguide-mcp.srv1608402.hstgr.cloud/mcp`), agent `agent-openbrain`. Token in the profile `.env` as
+  `MCP_MYGUIDE_API_KEY`; `config.yaml` holds only `Bearer ${MCP_MYGUIDE_API_KEY}`. **Include list of 14 tools**
+  (`mcp_servers.myguide.tools.include`): everything but `search_logs` and `list_log_events`, whose rows carry request
+  paths anyone can write — and this bot can run shell commands with Docker's socket. A tool MyGuide adds later stays
+  off until it is added to the list.
+- **Cron `myguide-watch`** (`* * * * *`, `--no-agent`, `--deliver whatsapp:Stephan`, `--failure-deliver local`):
+  `scripts/myguide-watch.sh` from this repo, copied to the profile's `scripts/`. It reads MyGuide's `GET /pulse` with
+  the agent `agent-watch`'s token (`/opt/data/profiles/openbrain/secrets/myguide-watch.token`, mode 600) and keeps
+  its state in `/opt/data/profiles/openbrain/myguide-watch/`. A tile red on two readings in a row and not yet
+  reported → `MyGuide 🔴 rot: <tiles> (<n> rot, <n> gelb)` + the admin link; each tile is confirmed on its own, so a
+  flapping tile cannot hide one that stays red. No model, no cost. Silent otherwise — also when the pulse cannot be
+  read, when nothing is red any more, and when the VPS or Hermes is down. A reported tile is forgotten after two
+  readings without it, so a tile that keeps going red and green for minutes at a time is reported each time.
+- **After a change of the script:** `git pull` in `/root/HermesPlusOpenbrain`, then
+  `install -m 755 -o 10000 -g 10000 /root/HermesPlusOpenbrain/scripts/myguide-watch.sh /docker/hermes-agent-7qpk/data/profiles/openbrain/scripts/`.
+- **Tokens** are made and removed only by Stephan in MyGuide's repo on the VPS
+  (`bash myguide/deploy/mcp-token.sh add|remove agent-openbrain|agent-watch`); MyGuide's Logs page shows each read as
+  `admin.agent_read` by that agent (the watcher: one row per 30 minutes).
+- **Off:** `hermes -p openbrain cron pause <id>` (the watcher); `hermes -p openbrain mcp remove myguide` (the tools).
 
 ## What was done (2026-08-28)
 

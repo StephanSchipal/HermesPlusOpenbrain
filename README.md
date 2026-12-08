@@ -513,6 +513,12 @@ after the cost page's data pointed at the actual cost driver: WhatsApp was 62% o
 No changes to this repo — both settings and the cron job live entirely in Hermes' own VPS data
 directory, outside anything `HermesPlusOpenbrain` deploys or owns.
 
+## Related: MyGuide on the WhatsApp bot
+
+Since 2026-12-08 the `openbrain` WhatsApp bot also reads MyGuide's operations data (MyGuide's read-only MCP server,
+14 tools) and a no-agent cron job `myguide-watch` warns on WhatsApp when a MyGuide Health tile turns red. Details:
+[`CaptureBotDocu.md`](CaptureBotDocu.md), "MyGuide on the `openbrain` bot".
+
 ## Related: Laptop-Dateizugriff via Tailscale
 
 Ein weiterer, unabhängiger Baustein auf demselben Hermes-Agent: kontrollierter Lese-/Schreibzugriff
