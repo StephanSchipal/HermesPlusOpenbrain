@@ -143,8 +143,13 @@ Spec: [`docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md`](docs/
   (`mcp_servers.myguide.tools.include`): everything but `search_logs` and `list_log_events`, whose rows carry request
   paths anyone can write — and this bot can run shell commands with Docker's socket. A tool MyGuide adds later stays
   off until it is added to the list. The Buzz agent `Hermes-openbrain` (same profile) gets the same tools. The list
-  is client-side only: the token itself allows all 16 on MyGuide's side.
-- **Cron `myguide-watch`** (`* * * * *`, `--no-agent`, `--deliver whatsapp:Stephan`, `--failure-deliver local`):
+  is client-side only: the token itself allows all 16 on MyGuide's side. Hermes adds 4 generic helpers to every
+  server (`list_resources`, `read_resource`, `list_prompts`, `get_prompt`), so its log says "registered 18". The bot
+  does not always call a tool (it once answered a cost question without one): name the tool when the answer matters
+  ("Benutze get_costs: …"). After a `myguide-mcp` recreate (every MyGuide deploy of it, every `mcp-token.sh
+  add|remove`) the gateway reconnects by itself within seconds; the include list survives a container restart.
+  `hermes mcp add` here asks two questions (authentication, then "Enable all tools?").
+- **Cron `myguide-watch`** (job `db617657c164`; `* * * * *`, `--no-agent`, `--deliver whatsapp:Stephan`, `--failure-deliver local`):
   `scripts/myguide-watch.sh` from this repo, copied to the profile's `scripts/`. It reads MyGuide's `GET /pulse` with
   the agent `agent-watch`'s token (`/opt/data/profiles/openbrain/secrets/myguide-watch.token`, mode 600) and keeps
   its state in `/opt/data/profiles/openbrain/myguide-watch/`. A tile red on two readings in a row and not yet

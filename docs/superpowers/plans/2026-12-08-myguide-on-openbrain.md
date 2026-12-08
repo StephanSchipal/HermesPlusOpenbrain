@@ -441,11 +441,11 @@ cd /root/myguide
 P=/docker/hermes-agent-7qpk/data/profiles/openbrain
 
 bash myguide/deploy/mcp-token.sh add agent-openbrain
-read -rs T; if [[ $T =~ ^mgmcp_[0-9a-f]{64}$ ]] && ! grep -q '^MCP_MYGUIDE_API_KEY=' "$P/.env"; then [ -z "$(tail -c1 "$P/.env")" ] || printf '\n' >> "$P/.env"; printf 'MCP_MYGUIDE_API_KEY=%s\n' "$T" >> "$P/.env"; echo saved; else echo 'NOT saved (not a token, or the key exists)'; fi; unset T
+read -rs T; T=${T//[[:space:]]/}; if [[ $T =~ ^mgmcp_[0-9a-f]{64}$ ]] && ! grep -q '^MCP_MYGUIDE_API_KEY=' "$P/.env"; then [ -z "$(tail -c1 "$P/.env")" ] || printf '\n' >> "$P/.env"; printf 'MCP_MYGUIDE_API_KEY=%s\n' "$T" >> "$P/.env"; echo saved; else echo 'NOT saved (not a token, or the key exists)'; fi; unset T
 
 bash myguide/deploy/mcp-token.sh add agent-watch
 install -d -m 700 -o 10000 -g 10000 "$P/secrets"
-read -rs T; if [[ $T =~ ^mgmcp_[0-9a-f]{64}$ ]]; then (umask 077; printf '%s\n' "$T" > "$P/secrets/myguide-watch.token") && chown 10000:10000 "$P/secrets/myguide-watch.token" && echo saved; else echo 'NOT saved (not a token)'; fi; unset T
+read -rs T; T=${T//[[:space:]]/}; if [[ $T =~ ^mgmcp_[0-9a-f]{64}$ ]]; then (umask 077; printf '%s\n' "$T" > "$P/secrets/myguide-watch.token") && chown 10000:10000 "$P/secrets/myguide-watch.token" && echo saved; else echo 'NOT saved (not a token)'; fi; unset T
 ```
 
 **Run it one line at a time** (never paste the block whole: the `read` would take the next pasted line as the token). At each silent prompt he pastes the token `mcp-token.sh` just showed and presses Enter; each `read` line must answer `saved`.
@@ -493,7 +493,7 @@ print("pre-check ok")
 PY
 
 docker exec -u hermes $C cp -p $P/config.yaml $P/config.yaml.bak-myguide </dev/null || { echo 'backup failed: nothing changed'; exit 1; }
-printf 'y\n' | docker exec -i $C hermes -p openbrain mcp add myguide --url https://myguide-mcp.srv1608402.hstgr.cloud/mcp --auth header
+printf 'y\ny\n' | docker exec -i $C hermes -p openbrain mcp add myguide --url https://myguide-mcp.srv1608402.hstgr.cloud/mcp --auth header
 
 docker exec -i -u hermes $C $PY - <<'PY' || rollback "include list"
 import os, shutil
@@ -533,7 +533,7 @@ echo "done: myguide added with 14 tools (not live until the restarts)"
 EOF
 ```
 
-Expected: `pre-check ok`, Hermes' "Connected! Found 16 tool(s) from 'myguide'" and its save message, `entry keys: … | include: 14`, `done: …`. Judge by the text (the pipeline's exit code is `sed`'s). `ROLLBACK` followed by `config.yaml restored` → stop and investigate (the backup is back; nothing restarted, so nothing is live). `ROLLBACK` WITHOUT `config.yaml restored` → the restore failed: at once `docker exec hermes-agent-7qpk-hermes-agent-1 hermes -p openbrain mcp remove myguide </dev/null` and check that `mcp list` no longer shows it (else the next unattended restart would load all 16). The window between `mcp add` and the include write is about a second and no client loads it unless it starts in exactly that second.
+(As run: Hermes asks "Does this server require authentication?" before "Enable all 16 tools?", hence two `y`; with one, the second question cancels and nothing is saved.) Expected: `pre-check ok`, Hermes' "Connected! Found 16 tool(s) from 'myguide'" and its save message, `entry keys: … | include: 14`, `done: …`. Judge by the text (the pipeline's exit code is `sed`'s). `ROLLBACK` followed by `config.yaml restored` → stop and investigate (the backup is back; nothing restarted, so nothing is live). `ROLLBACK` WITHOUT `config.yaml restored` → the restore failed: at once `docker exec hermes-agent-7qpk-hermes-agent-1 hermes -p openbrain mcp remove myguide </dev/null` and check that `mcp list` no longer shows it (else the next unattended restart would load all 16). The window between `mcp add` and the include write is about a second and no client loads it unless it starts in exactly that second.
 
 - [ ] **Step 2 (Claude): restart both clients, check**
 

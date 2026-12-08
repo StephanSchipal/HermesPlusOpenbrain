@@ -160,7 +160,8 @@ Tasks 3–7); the order and the rules:
    adds recreate `myguide-mcp` before the bot connects. Claude checks the results by count, length, prefix, owner
    and mode only.
 3. **The server, Claude, ONE gated script:** a pre-check (no `myguide` server yet, exactly one key line), a backup
-   of `config.yaml`, `hermes mcp add … --auth header` (answering `y`), at once the include list written with Hermes'
+   of `config.yaml`, `hermes mcp add … --auth header` (answering `y` twice: it first asks whether the server needs
+   authentication, then whether to enable all tools), at once the include list written with Hermes'
    own `ruamel.yaml` (as `hermes`, atomic, the header template and the absence of any token asserted); any failure
    restores the backup. Nothing is live until the WhatsApp gateway and the openbrain Buzz agent restart.
 4. **Restart both clients**, check `mcp list`, the effective tools (14; the two log tools absent), Stephan's
@@ -208,3 +209,35 @@ prints a canned body and HTTP code from files and records its arguments and stdi
   pages); a separate task.
 - A separate `myguide` Hermes profile (no WhatsApp possible, §1).
 - An all-clear, "pulse unreadable" or repeat message; yellow tiles; any write access to MyGuide.
+
+## 9. As built (2026-12-08, times UTC)
+
+- **Merge** `f9d12c1`, pulled on the VPS.
+- **Tokens:** `agent-openbrain` → the profile `.env` (`MCP_MYGUIDE_API_KEY`, one line); `agent-watch` →
+  `secrets/myguide-watch.token` (file 600, directory 700, both `10000:10000`, 70 characters). Deviation: the first
+  pastes put the `agent-openbrain` token into both places. It was found by comparing the SHA-256 of each stored token
+  with MyGuide's token list (printing only the agent name), and the token file was written again with `agent-watch`'s
+  token. The `read` lines now drop whitespace (`T=${T//[[:space:]]/}`) and print the length they got when they refuse.
+- **Server:** `hermes mcp add` asks two questions here — "Does this server require authentication?", then "Enable all
+  16 tools?" — so the script pipes `y\ny\n`. The first run sent one `y`: the second question read end-of-input and
+  cancelled, nothing was saved, and the rollback restored the unchanged `config.yaml`. The second run saved the
+  server and wrote the include list (14); `config.yaml` stayed `10000:10000 640`.
+- **Effective tools:** the log says `MCP server 'myguide' (HTTP): registered 18 tool(s)` = the 14 plus the 4 generic
+  helpers Hermes adds to every server (`list_resources`, `read_resource`, `list_prompts`, `get_prompt`; `openbrain`
+  has them too). Neither log tool is among them, before and after the container restart.
+- **WhatsApp tests:** health ✓ (`admin.agent_read` route `health`); the tool list ✓. The first cost question was
+  answered **without a tool call** (the bot's log shows only `get_health`); asked again naming the tool ("Benutze das
+  Tool get_costs: …"), it read route `costs`, 200. The bot does not always call a tool: name it when the answer
+  matters.
+- **Watcher:** two manual runs in a test state directory → `last=` / `reported=` (nothing red), then removed. The
+  delivery test (job `867f448ab801`, `--repeat 1`) arrived and removed itself. The real job is **`db617657c164`**
+  (`* * * * *`, no-agent, `deliver: whatsapp:Stephan`, `failure_deliver: local` in `cron/jobs.json`). Its state file
+  was 2 s old (644, directory 700), the runs `ok`, and MyGuide logged `admin.agent_read` by `agent-watch`, route
+  `health_pulse`.
+- **`myguide-mcp` recreate (19:16:50):** while the new container started, the gateway got a few 404s ("legacy
+  handshake rejected"), then connected again by itself (19:16:59, about 7 s later). The next WhatsApp question went
+  through `get_health`. No client restart is needed after a recreate.
+- **Container restart (19:19:26):** `gateway-default` up after 19 s; the include list present and equal before
+  `gateway-openbrain` started and again 2 minutes later; `mcp list` `myguide … 14 selected ✓ enabled`; the cron job ran
+  `ok`; 7 `buzz-acp` processes before and after; WhatsApp `connected`; the watcher's state file 45 s old.
+- **Clean-up:** `config.yaml.bak-myguide` deleted after these checks.
