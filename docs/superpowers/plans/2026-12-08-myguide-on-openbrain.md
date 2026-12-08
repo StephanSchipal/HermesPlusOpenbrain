@@ -73,7 +73,7 @@ STUBEOF
 cat > "$TMP/bin/mv" <<STUBEOF
 #!/bin/sh
 [ -f "\$STUB/mv.fail" ] && exit 1
-exec $REAL_MV "\$@"
+exec "$REAL_MV" "\$@"
 STUBEOF
 chmod +x "$TMP/bin/curl" "$TMP/bin/flock" "$TMP/bin/mv"
 
