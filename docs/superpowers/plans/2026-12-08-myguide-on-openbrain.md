@@ -1,0 +1,528 @@
+# MyGuide on the openbrain WhatsApp bot — Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Stephan can ask about MyGuide on WhatsApp (MyGuide's MCP server, 14 tools, on the Hermes profile `openbrain`), and a no-agent cron job `myguide-watch` warns him on WhatsApp when a MyGuide Health tile turns red.
+
+**Architecture:** Both pieces live on `openbrain`, the only Hermes profile with WhatsApp. Part 1 is configuration only: `hermes mcp add myguide` with the token in the profile `.env` and an include list of 14 tools. Part 2 is one bash script in this repo, run every minute by Hermes cron in `--no-agent` mode: it reads `GET /pulse`, keeps a two-line state file and prints a warning only for a confirmed, not yet reported red set; empty stdout is silent.
+
+**Tech Stack:** bash + curl (in the Hermes container), POSIX sh tests with stubs, Hermes Agent v0.22.5 CLI (`hermes mcp`, `hermes cron`), ruamel.yaml (Hermes' own YAML library) for the include list.
+
+**Spec:** `docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md` (read it first). Branch `myguide-on-openbrain` (exists; the spec is its first commit).
+
+**Ground rules for every task:**
+- Tokens never go through Claude or a chat. Stephan makes them (`mcp-token.sh`) and writes them himself with a hidden prompt. Never `cat`, `grep` the value of, or diff the profile `.env`, `config.yaml` backups or the token file in a transcript; check them by name, length and prefix only.
+- Never `docker inspect` the Hermes container without a `-f` template that prints no environment.
+- Scripts sent as `ssh … bash -s <<'EOF'`: give every `docker exec` inside them `</dev/null` (or its own `-i` heredoc), else it swallows the rest of the script.
+- `C=hermes-agent-7qpk-hermes-agent-1`; the profile's host path is `/docker/hermes-agent-7qpk/data/profiles/openbrain` (= `/opt/data/profiles/openbrain` in the container).
+- Merge, push and every VPS change only after Stephan's go.
+
+## File structure
+
+| File | Responsibility |
+|---|---|
+| `scripts/myguide-watch.sh` (new) | One pulse reading per run; confirm-then-report of the red set; the warning on stdout |
+| `scripts/tests/myguide-watch.test.sh` (new) | The script's behaviour with stub `curl` and `flock` |
+| `CaptureBotDocu.md` (modify) | A section "MyGuide on the `openbrain` bot"; the profile table row |
+| `README.md` (modify) | One line pointing to that section |
+| MyGuide repo `myguide/mcp/README.md`, `CLAUDE.md` (modify, Task 6) | The two new agents |
+
+---
+
+### Task 1: The watcher script, test first
+
+**Files:**
+- Create: `scripts/tests/myguide-watch.test.sh`
+- Create: `scripts/myguide-watch.sh`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `scripts/tests/myguide-watch.test.sh` with exactly this content:
+
+```sh
+#!/bin/sh
+# myguide-watch.sh: reports a red tile once it is confirmed (two readings in a
+# row) and not yet reported; silent otherwise; the token never in curl's
+# arguments; exit 0 always. Spec 2026-12-08-myguide-on-openbrain-design.md §3, §6.
+set -eu
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+STUB="$TMP"
+export STUB
+mkdir -p "$TMP/bin" "$TMP/secrets"
+
+# stub curl: records its arguments and stdin, prints the canned body, then the
+# HTTP code after a newline (what `-w '\n%{http_code}'` does); fails like a timeout on request
+cat > "$TMP/bin/curl" <<'STUBEOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$STUB/curl.args"
+cat > "$STUB/curl.stdin"
+[ -f "$STUB/curl.fail" ] && exit 28
+cat "$STUB/body"
+printf '\n%s' "$(cat "$STUB/code")"
+STUBEOF
+# stub flock: "held" while $STUB/flock.held exists
+cat > "$TMP/bin/flock" <<'STUBEOF'
+#!/bin/sh
+[ -f "$STUB/flock.held" ] && exit 1
+exit 0
+STUBEOF
+chmod +x "$TMP/bin/curl" "$TMP/bin/flock"
+
+TOKEN="mgmcp_$(printf '%064d' 0 | tr 0 a)"
+printf '%s\n' "$TOKEN" > "$TMP/secrets/token"
+PATH="$TMP/bin:$PATH"
+export PATH
+export MYGUIDE_PULSE_URL=https://pulse.example/pulse
+export MYGUIDE_WATCH_TOKEN_FILE="$TMP/secrets/token"
+export MYGUIDE_WATCH_STATE_DIR="$TMP/state"
+export MYGUIDE_HEALTH_URL=https://health.example/
+WATCH="bash $(pwd)/scripts/myguide-watch.sh"
+NL='
+'
+STATE="$TMP/state/state"
+
+fail() { echo "FAIL: $*"; exit 1; }
+# poll CODE BODY: one run with that answer; OUT = its stdout. An empty BODY is an empty body.
+poll() {
+  printf '%s' "$1" > "$TMP/code"
+  if [ -n "$2" ]; then printf '%s\n' "$2" > "$TMP/body"; else : > "$TMP/body"; fi
+  set +e
+  OUT=$($WATCH)
+  RC=$?
+  set -e
+  [ "$RC" -eq 0 ] || fail "exit code $RC for '$2'"
+}
+silent() { poll "$1" "$2"; [ -z "$OUT" ] || fail "expected silence for '$2', got: $OUT"; }
+warns() { poll "$2" "$3"; [ "$OUT" = "$1" ] || fail "expected '$1' for '$3', got: $OUT"; }
+calls() { if [ -f "$TMP/curl.args" ]; then wc -l < "$TMP/curl.args" | tr -d ' '; else echo 0; fi; }
+
+GREEN='0,3,0 66fba163 yellow=feedback,openrouter,testing'
+R1='1,3,0 0a1b2c3d red=overpass yellow=feedback,openrouter,testing'
+R2='2,3,0 4e5f6a7b red=embed,overpass yellow=feedback,openrouter,testing'
+W1="MyGuide 🔴 rot: overpass (1 rot, 3 gelb)${NL}https://health.example/"
+W2="MyGuide 🔴 rot: embed, overpass (2 rot, 3 gelb)${NL}https://health.example/"
+
+# confirm, then report once
+silent 200 "$R1"
+warns "$W1" 200 "$R1"
+silent 200 "$R1"
+
+# a second red tile: a new warning naming both
+silent 200 "$R2"
+warns "$W2" 200 "$R2"
+
+# one tile goes back: silent, `reported` shrinks; it turns red again: reported again
+silent 200 "$R1"
+silent 200 "$R1"
+grep -qx 'reported=overpass' "$STATE" || fail "reported did not shrink: $(cat "$STATE")"
+silent 200 "$R2"
+warns "$W2" 200 "$R2"
+
+# nothing red on two readings: reset; the next red is reported again
+silent 200 "$GREEN"
+silent 200 "$GREEN"
+grep -qx 'reported=' "$STATE" || fail "no reset: $(cat "$STATE")"
+silent 200 "$R1"
+warns "$W1" 200 "$R1"
+
+# a flap after a report (green once, then red twice) stays silent
+silent 200 "$GREEN"
+silent 200 "$R1"
+silent 200 "$R1"
+
+# grey tiles are counted only when there are some
+rm -rf "$TMP/state"
+G='1,0,2 8c9d0e1f red=overpass grey=probe:myguide-web,search'
+silent 200 "$G"
+warns "MyGuide 🔴 rot: overpass (1 rot, 0 gelb, 2 grau)${NL}https://health.example/" 200 "$G"
+
+# anything but one good line with HTTP 200 is no reading: silent, state unchanged
+cp "$STATE" "$TMP/state.before"
+silent 401 ''
+silent 502 'error unreachable'
+silent 200 ''
+silent 200 "$R2${NL}$R2"
+silent 200 '1,3 0a1b2c3d red=overpass'
+silent 200 '1,3,0 0a1b2c3d red=Overpass'
+silent 200 '1,3,0 0A1B2C3D red=overpass'
+touch "$TMP/curl.fail"
+silent 200 "$R2"
+rm -f "$TMP/curl.fail"
+cmp -s "$STATE" "$TMP/state.before" || fail "a failed reading changed the state"
+
+# the token: never an argument, only in curl's stdin config; never --compressed
+grep -q -- "$TOKEN" "$TMP/curl.args" && fail "token in curl's arguments"
+grep -q -- "Authorization: Bearer $TOKEN" "$TMP/curl.stdin" || fail "token not in curl's stdin config"
+grep -q -- '--compressed' "$TMP/curl.args" && fail "--compressed used"
+grep -q -- 'https://pulse.example/pulse' "$TMP/curl.args" || fail "pulse URL not requested"
+
+# no or a malformed token: silent, curl not called
+n=$(calls)
+mv "$TMP/secrets/token" "$TMP/secrets/token.off"
+silent 200 "$R2"
+printf 'mgmcp_short\n' > "$TMP/secrets/token"
+silent 200 "$R2"
+[ "$(calls)" = "$n" ] || fail "curl called without a valid token"
+mv "$TMP/secrets/token.off" "$TMP/secrets/token"
+
+# a held lock: silent, curl not called
+touch "$TMP/flock.held"
+silent 200 "$R2"
+[ "$(calls)" = "$n" ] || fail "curl called while the lock was held"
+rm -f "$TMP/flock.held"
+
+echo "PASS: myguide-watch"
+```
+
+- [ ] **Step 2: Run it and see it fail**
+
+Run (repo root, Git Bash): `sh scripts/tests/myguide-watch.test.sh`
+Expected: `FAIL: exit code 127 for '1,3,0 0a1b2c3d red=overpass …'` (bash cannot open the missing script).
+
+- [ ] **Step 3: Write the script**
+
+Create `scripts/myguide-watch.sh` with exactly this content (UTF-8; `.gitattributes` keeps `*.sh` as LF):
+
+```bash
+#!/bin/bash
+# myguide-watch — a Hermes no-agent cron job on the `openbrain` profile (spec
+# docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md §3).
+# Reads MyGuide's health pulse once. Prints a WhatsApp warning only when a red
+# tile is confirmed (the same red set on two readings in a row) and was not
+# reported yet; prints nothing otherwise. Always exits 0: Hermes delivers
+# stdout verbatim, and empty stdout is silent.
+set -u
+
+PULSE_URL=${MYGUIDE_PULSE_URL:-https://myguide-mcp.srv1608402.hstgr.cloud/pulse}
+TOKEN_FILE=${MYGUIDE_WATCH_TOKEN_FILE:-/opt/data/profiles/openbrain/secrets/myguide-watch.token}
+STATE_DIR=${MYGUIDE_WATCH_STATE_DIR:-/opt/data/profiles/openbrain/myguide-watch}
+HEALTH_URL=${MYGUIDE_HEALTH_URL:-https://myguide-admin.srv1608402.hstgr.cloud/}
+
+LINE_RE='^[0-9]+,[0-9]+,[0-9]+ [0-9a-f]{8}( (red|yellow|grey)=[a-z0-9_:.-]+(,[a-z0-9_:.-]+)*)*$'
+TOKEN_RE='^mgmcp_[0-9a-f]{64}$'
+NL=$'\n'
+
+watch() {
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  exec 9>"$STATE_DIR/lock" 2>/dev/null || return 0
+  flock -n 9 || return 0
+
+  local token=""
+  [ -r "$TOKEN_FILE" ] || return 0
+  IFS= read -r token < "$TOKEN_FILE" || true
+  token=${token%$'\r'}
+  [[ $token =~ $TOKEN_RE ]] || return 0
+
+  # The token goes to curl through its config on stdin (-K -), never as an
+  # argument. Never --compressed: the container's libbrotli is unpatched.
+  local out code line
+  out=$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
+    | curl -sS --max-time 10 -K - -w '\n%{http_code}' -- "$PULSE_URL" 2>/dev/null) || return 0
+  code=${out##*"$NL"}
+  line=${out%"$NL"*}
+  line=${line%"$NL"}
+  [ "$code" = 200 ] || return 0
+  [[ $line =~ $LINE_RE ]] || return 0
+
+  local n_red n_yellow n_grey red="" part
+  IFS=, read -r n_red n_yellow n_grey <<< "${line%% *}"
+  for part in $line; do
+    case $part in red=*) red=${part#red=} ;; esac
+  done
+
+  local state="$STATE_DIR/state" last="" reported="" l
+  if [ -r "$state" ]; then
+    while IFS= read -r l; do
+      case $l in
+        last=*) last=${l#last=} ;;
+        reported=*) reported=${l#reported=} ;;
+      esac
+    done < "$state"
+  fi
+
+  local message="" key fresh=""
+  if [ "$red" = "$last" ]; then   # confirmed: the same red set twice in a row
+    for key in ${red//,/ }; do
+      case ",$reported," in *",$key,"*) ;; *) fresh=1 ;; esac
+    done
+    if [ -n "$fresh" ]; then
+      message="MyGuide 🔴 rot: ${red//,/, } ($n_red rot, $n_yellow gelb"
+      [ "$n_grey" -gt 0 ] && message="$message, $n_grey grau"
+      message="$message)$NL$HEALTH_URL"
+    fi
+    reported=$red
+  fi
+
+  # The state first: a message whose state was not saved would repeat every minute.
+  printf 'last=%s\nreported=%s\n' "$red" "$reported" > "$state.tmp.$$" 2>/dev/null \
+    && mv -f "$state.tmp.$$" "$state" 2>/dev/null || { rm -f "$state.tmp.$$"; return 0; }
+  [ -n "$message" ] && printf '%s\n' "$message"
+  return 0
+}
+
+watch
+exit 0
+```
+
+Notes for the implementer:
+- `mkdir` then a separate `chmod 700` (Git Bash refuses `mkdir -m`; the `chmod` failure there is ignored).
+- The state is written before the warning is printed: a warning whose state was not saved would repeat every minute.
+- `-K -` passes the header through curl's config on stdin, so the token is never a process argument.
+
+- [ ] **Step 4: Run the test and see it pass**
+
+Run: `sh scripts/tests/myguide-watch.test.sh`
+Expected: `PASS: myguide-watch`. Also run the other two tests (`sh scripts/tests/buzz-wrap.test.sh`, `sh scripts/tests/buzz-agent-supervise.test.sh`) to be sure nothing else broke.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add scripts/myguide-watch.sh scripts/tests/myguide-watch.test.sh
+git commit -m "feat: myguide-watch — WhatsApp warning on a confirmed red MyGuide tile
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 2: Documentation in this repo
+
+**Files:**
+- Modify: `CaptureBotDocu.md` (profile table row of `openbrain`; a new section before "## What was done (2026-08-28)")
+- Modify: `README.md` (one line near the "Related" sections, after "## Related: Laptop-Dateizugriff via Tailscale"'s block or wherever the README lists other bot docs)
+
+- [ ] **Step 1: Profile table**
+
+In `CaptureBotDocu.md`, the `openbrain` row's "Owns" cell gets, after "`openbrain` MCP only,": "`myguide` MCP (14 tools, see below), `myguide-watch` cron,". Change "`openbrain` MCP only" to "`openbrain` and `myguide` MCPs".
+
+- [ ] **Step 2: The new section**
+
+Insert before "## What was done (2026-08-28)":
+
+```markdown
+## MyGuide on the `openbrain` bot (since 2026-12-08)
+
+Spec: [`docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md`](docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md).
+
+- **MCP server `myguide`** — MyGuide's read-only MCP server
+  (`https://myguide-mcp.srv1608402.hstgr.cloud/mcp`), agent `agent-openbrain`. Token in the profile `.env` as
+  `MCP_MYGUIDE_API_KEY`; `config.yaml` holds only `Bearer ${MCP_MYGUIDE_API_KEY}`. **Include list of 14 tools**
+  (`mcp_servers.myguide.tools.include`): everything but `search_logs` and `list_log_events`, whose rows carry request
+  paths anyone can write — and this bot can run shell commands with Docker's socket. A tool MyGuide adds later stays
+  off until it is added to the list.
+- **Cron `myguide-watch`** (`* * * * *`, `--no-agent`, `--deliver whatsapp:Stephan`, `--failure-deliver local`):
+  `scripts/myguide-watch.sh` from this repo, copied to the profile's `scripts/`. It reads MyGuide's `GET /pulse` with
+  the agent `agent-watch`'s token (`/opt/data/profiles/openbrain/secrets/myguide-watch.token`, mode 600) and keeps
+  its state in `/opt/data/profiles/openbrain/myguide-watch/`. A red tile seen on two readings in a row and not yet
+  reported → `MyGuide 🔴 rot: <tiles> (<n> rot, <n> gelb)` + the admin link. No model, no cost. Silent otherwise —
+  also when the pulse cannot be read, when nothing is red any more, and when the VPS or Hermes is down.
+- **After a change of the script:** `git pull` in `/root/HermesPlusOpenbrain`, then
+  `install -m 755 -o 10000 -g 10000 /root/HermesPlusOpenbrain/scripts/myguide-watch.sh /docker/hermes-agent-7qpk/data/profiles/openbrain/scripts/`.
+- **Tokens** are made and removed only by Stephan in MyGuide's repo on the VPS
+  (`bash myguide/deploy/mcp-token.sh add|remove agent-openbrain|agent-watch`); MyGuide's Logs page shows each read as
+  `admin.agent_read` by that agent (the watcher: one row per 30 minutes).
+- **Off:** `hermes -p openbrain cron pause <id>` (the watcher); `hermes -p openbrain mcp remove myguide` (the tools).
+```
+
+- [ ] **Step 3: README pointer**
+
+Add to `README.md`, in the section that lists the bot docs (search for `CaptureBotDocu.md`; if it is not linked anywhere, add a short "## Related: MyGuide on the WhatsApp bot" section before "## Related: Laptop-Dateizugriff via Tailscale"):
+
+```markdown
+## Related: MyGuide on the WhatsApp bot
+
+Since 2026-12-08 the `openbrain` WhatsApp bot also reads MyGuide's operations data (MyGuide's read-only MCP server,
+14 tools) and a no-agent cron job `myguide-watch` warns on WhatsApp when a MyGuide Health tile turns red. Details:
+[`CaptureBotDocu.md`](CaptureBotDocu.md), "MyGuide on the `openbrain` bot".
+```
+
+- [ ] **Step 4: Commit**
+
+```bash
+git add CaptureBotDocu.md README.md
+git commit -m "docs: MyGuide MCP and myguide-watch on the openbrain bot
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+```
+
+---
+
+### Task 3: Final review, merge, push, pull on the VPS
+
+- [ ] **Step 1:** A final review subagent reads the spec, the script, the test and the docs (diff `main...myguide-on-openbrain`); fix what it finds, rerun the tests.
+- [ ] **Step 2:** Stephan's go. Then `git switch main && git merge --no-ff myguide-on-openbrain -m "Merge branch 'myguide-on-openbrain': MyGuide MCP + myguide-watch on the openbrain bot"` and `git push origin main`. Leave the unrelated working-tree changes (`hostinger.jpg`, `BACKLOG.md`, `.claude/`) alone.
+- [ ] **Step 3:** On the VPS: `git -C /root/HermesPlusOpenbrain pull --ff-only` → the merge commit is HEAD.
+
+---
+
+### Task 4: Part 1 — the `myguide` MCP server on `openbrain`
+
+- [ ] **Step 1 (Stephan, his SSH session):**
+
+```bash
+cd /root/myguide && bash myguide/deploy/mcp-token.sh add agent-openbrain
+E=/docker/hermes-agent-7qpk/data/profiles/openbrain/.env
+grep -q '^MCP_MYGUIDE_API_KEY=' "$E" && echo 'key exists' || { read -rs T && printf 'MCP_MYGUIDE_API_KEY=%s\n' "$T" >> "$E"; unset T; }
+```
+
+He pastes the token at the silent prompt and presses Enter.
+
+- [ ] **Step 2 (Claude): check the key by length and prefix only**
+
+```bash
+ssh root@srv1608402.hstgr.cloud 'E=/docker/hermes-agent-7qpk/data/profiles/openbrain/.env; grep -c "^MCP_MYGUIDE_API_KEY=" "$E"; grep "^MCP_MYGUIDE_API_KEY=" "$E" | cut -d= -f2- | awk "{print length(\$0), substr(\$0,1,6)}"; stat -c "%U %a" "$E"'
+```
+
+Expected: `1`, `70 mgmcp_`, `hermes 600` (or the mode it had before; note it).
+
+- [ ] **Step 3 (Claude): back up config.yaml, add the server**
+
+```bash
+ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
+C=hermes-agent-7qpk-hermes-agent-1
+P=/opt/data/profiles/openbrain
+docker exec -u hermes $C cp -p $P/config.yaml $P/config.yaml.bak-myguide-$(date -u +%Y%m%dT%H%M%SZ) </dev/null
+printf 'y\n' | docker exec -i $C hermes -p openbrain mcp add myguide --url https://myguide-mcp.srv1608402.hstgr.cloud/mcp --auth header
+EOF
+```
+
+Expected: "Connected! Found 16 tool(s) from 'myguide'" and a saved server. If it asks for a token, STOP (the `.env` key was not found): answer nothing, Ctrl-C, check Step 2.
+
+- [ ] **Step 4 (Claude): the include list, at once**
+
+Write the list with Hermes' own YAML library, as the `hermes` user, touching only `mcp_servers.myguide.tools.include`:
+
+```bash
+ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
+docker exec -i -u hermes hermes-agent-7qpk-hermes-agent-1 /opt/hermes/.venv/bin/python - <<'PY'
+import os, shutil
+from ruamel.yaml import YAML
+TOOLS = ["get_health", "get_version", "get_live", "get_costs", "get_tariffs", "get_balances", "get_activity",
+         "list_testing_entries", "get_testing_entry", "list_settings", "get_setting", "get_setting_history",
+         "get_feedback_overview", "list_users"]
+p = "/opt/data/profiles/openbrain/config.yaml"
+y = YAML()
+y.preserve_quotes = True
+with open(p) as f:
+    c = y.load(f)
+s = c["mcp_servers"]["myguide"]
+tools = s.get("tools")
+if not isinstance(tools, dict):
+    tools = {}
+    s["tools"] = tools
+tools["include"] = TOOLS
+tmp = p + ".tmp-myguide"
+with open(tmp, "w") as f:
+    y.dump(c, f)
+shutil.copymode(p, tmp)
+os.replace(tmp, p)
+c2 = YAML(typ="safe").load(open(p))
+inc = c2["mcp_servers"]["myguide"]["tools"]["include"]
+print("include:", len(inc), sorted(inc) == sorted(TOOLS))
+print("header template only:", all("${" in str(v) for v in (c2["mcp_servers"]["myguide"].get("headers") or {}).values()))
+PY
+EOF
+```
+
+Expected: `include: 14 True` and `header template only: True`.
+
+- [ ] **Step 5 (Claude): restart the openbrain gateway, check**
+
+```bash
+ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
+C=hermes-agent-7qpk-hermes-agent-1
+docker exec $C /command/s6-svc -r /run/service/gateway-openbrain </dev/null
+sleep 20
+docker exec $C hermes -p openbrain mcp list </dev/null
+docker logs --since 2m $C 2>&1 | grep -i -E "myguide|whatsapp.*(ready|connected)|error" | tail -20
+EOF
+```
+
+Expected: `myguide … 14 … ✓ enabled` (or the include count shown), the WhatsApp bridge `connected`, no `myguide` error. Then re-run Step 4's two check lines alone (the `c2` part) to be sure the list survived the restart.
+
+- [ ] **Step 6 (Stephan): WhatsApp test**
+
+He sends "Wie geht's MyGuide?" and, e.g., "Was hat MyGuide gestern gekostet?". Expected: answers from `get_health` / `get_costs`.
+
+- [ ] **Step 7 (Claude): MyGuide's audit rows**
+
+With the MyGuide MCP here (`search_logs`, event `admin.agent_read`, since the test): rows with `by` `agent-openbrain` and routes `health` / `costs`.
+
+---
+
+### Task 5: Part 2 — the watcher `myguide-watch`
+
+- [ ] **Step 1 (Stephan, his SSH session):**
+
+```bash
+cd /root/myguide && bash myguide/deploy/mcp-token.sh add agent-watch
+D=/docker/hermes-agent-7qpk/data/profiles/openbrain/secrets
+install -d -m 700 -o 10000 -g 10000 "$D"
+read -rs T && (umask 077; printf '%s\n' "$T" > "$D/myguide-watch.token"); unset T
+chown 10000:10000 "$D/myguide-watch.token"
+```
+
+- [ ] **Step 2 (Claude): check the file by length only, install the script**
+
+```bash
+ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
+F=/docker/hermes-agent-7qpk/data/profiles/openbrain/secrets/myguide-watch.token
+stat -c '%U %a %s' "$F"; head -1 "$F" | awk '{print length($0), substr($0,1,6)}'
+install -m 755 -o 10000 -g 10000 /root/HermesPlusOpenbrain/scripts/myguide-watch.sh /docker/hermes-agent-7qpk/data/profiles/openbrain/scripts/
+ls -l /docker/hermes-agent-7qpk/data/profiles/openbrain/scripts/
+EOF
+```
+
+Expected: `hermes 600 71` (70 characters + newline), `70 mgmcp_`, the script `-rwxr-xr-x hermes hermes`.
+
+- [ ] **Step 3 (Claude): one run by hand as `hermes`, twice**
+
+```bash
+ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
+C=hermes-agent-7qpk-hermes-agent-1
+for i in 1 2; do docker exec -u hermes $C bash /opt/data/profiles/openbrain/scripts/myguide-watch.sh </dev/null; echo "rc=$?"; done
+docker exec -u hermes $C cat /opt/data/profiles/openbrain/myguide-watch/state </dev/null
+EOF
+```
+
+Expected: `rc=0` twice, no other output while nothing is red (compare with `get_health` here), a state file `last=` / `reported=` naming the current red set (empty now). If a tile IS red now, the second run prints the warning — that is correct.
+
+- [ ] **Step 4 (Claude): delivery test, once**
+
+```bash
+ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
+C=hermes-agent-7qpk-hermes-agent-1
+P=/opt/data/profiles/openbrain/scripts
+docker exec -i -u hermes $C sh -c "cat > $P/myguide-watch-test.sh && chmod 755 $P/myguide-watch-test.sh" <<'T'
+#!/bin/bash
+echo 'MyGuide 🔴 Test: so sieht eine Warnung aus.'
+T
+docker exec $C hermes -p openbrain cron create 1m --name myguide-watch-test --repeat 1 --no-agent --script myguide-watch-test.sh --deliver whatsapp:Stephan </dev/null
+EOF
+```
+
+Stephan confirms the message arrived (within about 2 minutes). Then: `hermes -p openbrain cron list` (the test job is gone or finished; remove it by id if it is still listed) and `rm` the test script.
+
+- [ ] **Step 5 (Claude): the real job**
+
+```bash
+ssh root@srv1608402.hstgr.cloud 'docker exec hermes-agent-7qpk-hermes-agent-1 hermes -p openbrain cron create "* * * * *" --name myguide-watch --no-agent --script myguide-watch.sh --deliver whatsapp:Stephan --failure-deliver local </dev/null; docker exec hermes-agent-7qpk-hermes-agent-1 hermes -p openbrain cron list </dev/null'
+```
+
+Expected: `myguide-watch [active]`, `Mode: no-agent`, `Deliver: whatsapp:Stephan`. Note the job id.
+
+- [ ] **Step 6 (Claude): after 3–5 minutes**
+
+`hermes -p openbrain cron runs <id>` (or `cron list`): the last runs `ok`; the state file's mtime is fresh; MyGuide's `search_logs` shows `admin.agent_read` by `agent-watch`, route `health_pulse` (one row per 30 minutes).
+
+---
+
+### Task 6: Restart check and "As built"
+
+- [ ] **Step 1 (Claude, with Stephan's OK for the moment — it stops every Hermes bot for about a minute):**
+`docker restart hermes-agent-7qpk-hermes-agent-1`; within about 2 minutes the standalone watchdog brings `openbrain` up (`/var/log/hermes-standalone-gateways-watchdog.log`); then `hermes -p openbrain mcp list` (myguide, include list unchanged — re-run Task 4 Step 4's check part), `cron list` (myguide-watch active), WhatsApp bridge `connected`. If the include list or the server is gone after the restart, restore it (Task 4 Steps 3–5) and record that hand edits do not survive here.
+- [ ] **Step 2: Spec "As built"** — a section `## 9. As built` in the spec (dates, job id, what the checks showed, any deviation); commit on `main` of this repo, push (Stephan's go covers docs).
+- [ ] **Step 3: MyGuide repo** — on a branch `myguide-openbrain-agents`: `myguide/mcp/README.md` (under "Agents and tokens": "`agent-openbrain` — the Hermes WhatsApp bot `openbrain` (14 tools, include list; see the HermesPlusOpenbrain repo's `CaptureBotDocu.md`); `agent-watch` — the Hermes cron job `myguide-watch` (`GET /pulse` once a minute, WhatsApp warning on a confirmed red tile)") and `CLAUDE.md`'s decision-78 entry (replace "open: an `agent-watch` token (`mcp-token.sh add agent-watch`) before a long watcher run;" with "since <date> the agent `agent-watch` is the Hermes cron job `myguide-watch` on the `openbrain` WhatsApp bot (HermesPlusOpenbrain repo), and `agent-openbrain` that bot's MCP connection (14 tools, no log tools);"); commit, Stephan's go, merge, push. No deploy (docs only).
+- [ ] **Step 4:** Update the memory `project-myguide-agentic-mcp.md` (both agents live, the job id, the include list rule).
