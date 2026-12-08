@@ -4,7 +4,7 @@
 
 **Goal:** Stephan can ask about MyGuide on WhatsApp (MyGuide's MCP server, 14 tools, on the Hermes profile `openbrain`), and a no-agent cron job `myguide-watch` warns him on WhatsApp when a MyGuide Health tile turns red.
 
-**Architecture:** Both pieces live on `openbrain`, the only Hermes profile with WhatsApp. Part 1 is configuration only: `hermes mcp add myguide` with the token in the profile `.env` and an include list of 14 tools. Part 2 is one bash script in this repo, run every minute by Hermes cron in `--no-agent` mode: it reads `GET /pulse`, keeps a two-line state file and prints a warning only for a confirmed, not yet reported red set; empty stdout is silent.
+**Architecture:** Both pieces live on `openbrain`, the only Hermes profile with WhatsApp. Part 1 is configuration only: `hermes mcp add myguide` with the token in the profile `.env` and an include list of 14 tools. Part 2 is one bash script in this repo, run every minute by Hermes cron in `--no-agent` mode: it reads `GET /pulse`, keeps a two-line state file and prints a warning only for a red tile confirmed on two readings in a row (each tile on its own) and not yet reported; empty stdout is silent.
 
 **Tech Stack:** bash + curl (in the Hermes container), POSIX sh tests with stubs, Hermes Agent v0.22.5 CLI (`hermes mcp`, `hermes cron`), ruamel.yaml (Hermes' own YAML library) for the include list.
 
@@ -21,7 +21,7 @@
 
 | File | Responsibility |
 |---|---|
-| `scripts/myguide-watch.sh` (new) | One pulse reading per run; confirm-then-report of the red set; the warning on stdout |
+| `scripts/myguide-watch.sh` (new) | One pulse reading per run; confirm-then-report per red tile; the warning on stdout |
 | `scripts/tests/myguide-watch.test.sh` (new) | The script's behaviour with stub `curl` and `flock` |
 | `CaptureBotDocu.md` (modify) | A section "MyGuide on the `openbrain` bot"; the profile table row |
 | `README.md` (modify) | One line pointing to that section |
@@ -250,8 +250,8 @@ Create `scripts/myguide-watch.sh` with exactly this content (UTF-8; `.gitattribu
 # myguide-watch — a Hermes no-agent cron job on the `openbrain` profile (spec
 # docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md §3).
 # Reads MyGuide's health pulse once. Prints a WhatsApp warning only when a red
-# tile is confirmed (the same red set on two readings in a row) and was not
-# reported yet; prints nothing otherwise. Always exits 0: Hermes delivers
+# tile is confirmed (red on two readings in a row, each tile on its own) and was
+# not reported yet; prints nothing otherwise. Always exits 0: Hermes delivers
 # stdout verbatim, and empty stdout is silent.
 set -u
 
@@ -424,52 +424,76 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ### Task 3: Final review, merge, push, pull on the VPS
 
-- [ ] **Step 1:** A final review subagent reads the spec, the script, the test and the docs (diff `main...myguide-on-openbrain`); fix what it finds, rerun the tests.
+- [x] **Step 1:** A final review subagent read the spec, the script, the test, the docs and the rollout (2026-12-08); its findings are folded into Tasks 4–7 below (the Buzz agent on the same profile, one gated script for the server and its include list, the effective-tools check, the token input checks, a separate state directory for the manual runs, the `myguide-mcp` recreate check).
 - [ ] **Step 2:** Stephan's go. Then `git switch main && git merge --no-ff myguide-on-openbrain -m "Merge branch 'myguide-on-openbrain': MyGuide MCP + myguide-watch on the openbrain bot"` and `git push origin main`. Leave the unrelated working-tree changes (`hostinger.jpg`, `BACKLOG.md`, `.claude/`) alone.
 - [ ] **Step 3:** On the VPS: `git -C /root/HermesPlusOpenbrain pull --ff-only` → the merge commit is HEAD.
 
 ---
 
-### Task 4: Part 1 — the `myguide` MCP server on `openbrain`
+### Task 4: The two tokens (Stephan), checked by numbers only
 
-- [ ] **Step 1 (Stephan, his SSH session):**
+Both tokens first, back to back: each `mcp-token.sh add` recreates `myguide-mcp` (a few seconds), so this happens before the bot connects. It also drops Claude Code's own `myguide` MCP session: reconnect it (`/mcp`) before Task 5 Step 5.
 
-```bash
-cd /root/myguide && bash myguide/deploy/mcp-token.sh add agent-openbrain
-E=/docker/hermes-agent-7qpk/data/profiles/openbrain/.env
-grep -q '^MCP_MYGUIDE_API_KEY=' "$E" && echo 'key exists' || { read -rs T && printf 'MCP_MYGUIDE_API_KEY=%s\n' "$T" >> "$E"; unset T; }
-```
-
-He pastes the token at the silent prompt and presses Enter.
-
-- [ ] **Step 2 (Claude): check the key by length and prefix only**
+- [ ] **Step 1 (Stephan, his own SSH session, `bash`):**
 
 ```bash
-ssh root@srv1608402.hstgr.cloud 'E=/docker/hermes-agent-7qpk/data/profiles/openbrain/.env; grep -c "^MCP_MYGUIDE_API_KEY=" "$E"; grep "^MCP_MYGUIDE_API_KEY=" "$E" | cut -d= -f2- | awk "{print length(\$0), substr(\$0,1,6)}"; stat -c "%U %a" "$E"'
+cd /root/myguide
+P=/docker/hermes-agent-7qpk/data/profiles/openbrain
+
+bash myguide/deploy/mcp-token.sh add agent-openbrain
+read -rs T; if [[ $T =~ ^mgmcp_[0-9a-f]{64}$ ]] && ! grep -q '^MCP_MYGUIDE_API_KEY=' "$P/.env"; then [ -z "$(tail -c1 "$P/.env")" ] || printf '\n' >> "$P/.env"; printf 'MCP_MYGUIDE_API_KEY=%s\n' "$T" >> "$P/.env"; echo saved; else echo 'NOT saved (not a token, or the key exists)'; fi; unset T
+
+bash myguide/deploy/mcp-token.sh add agent-watch
+install -d -m 700 -o 10000 -g 10000 "$P/secrets"
+read -rs T; if [[ $T =~ ^mgmcp_[0-9a-f]{64}$ ]]; then (umask 077; printf '%s\n' "$T" > "$P/secrets/myguide-watch.token") && chown 10000:10000 "$P/secrets/myguide-watch.token" && echo saved; else echo 'NOT saved (not a token)'; fi; unset T
 ```
 
-Expected: `1`, `70 mgmcp_`, `hermes 600` (or the mode it had before; note it).
+At each silent prompt he pastes the token `mcp-token.sh` just showed and presses Enter; each `read` line must answer `saved`.
 
-- [ ] **Step 3 (Claude): back up config.yaml, add the server**
+- [ ] **Step 2 (Claude): check by length, prefix, owner and mode only**
 
 ```bash
 ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
-C=hermes-agent-7qpk-hermes-agent-1
-P=/opt/data/profiles/openbrain
-docker exec -u hermes $C cp -p $P/config.yaml $P/config.yaml.bak-myguide-$(date -u +%Y%m%dT%H%M%SZ) </dev/null
-printf 'y\n' | docker exec -i $C hermes -p openbrain mcp add myguide --url https://myguide-mcp.srv1608402.hstgr.cloud/mcp --auth header
+P=/docker/hermes-agent-7qpk/data/profiles/openbrain
+grep -c '^MCP_MYGUIDE_API_KEY=' $P/.env
+grep '^MCP_MYGUIDE_API_KEY=' $P/.env | cut -d= -f2- | awk '{print length($0), substr($0,1,6)}'
+head -1 $P/secrets/myguide-watch.token | awk '{print length($0), substr($0,1,6)}'
+stat -c '%u:%g %a %n' $P/.env $P/secrets $P/secrets/myguide-watch.token
+tail -1 $P/.env | cut -d= -f1
 EOF
 ```
 
-Expected: "Connected! Found 16 tool(s) from 'myguide'" and a saved server. If it asks for a token, STOP (the `.env` key was not found): answer nothing, Ctrl-C, check Step 2.
+Expected: `1`; `70 mgmcp_`; `70 mgmcp_`; `10000:10000 600 …/.env`, `10000:10000 700 …/secrets`, `10000:10000 600 …/myguide-watch.token`; the last `.env` line's name is `MCP_MYGUIDE_API_KEY` (the line before it intact — the newline guard).
 
-- [ ] **Step 4 (Claude): the include list, at once**
+---
 
-Write the list with Hermes' own YAML library, as the `hermes` user, touching only `mcp_servers.myguide.tools.include`:
+### Task 5: Part 1 — the `myguide` MCP server on `openbrain`
+
+Two clients read this profile's MCP servers: the WhatsApp gateway (`gateway-openbrain`) and the Buzz agent `Hermes-openbrain` (`buzz-acp` → `hermes -p openbrain acp`, permission mode `dont-ask`, answers its owner only). Both load MCP servers when they start; nothing is live until both restart in Step 2.
+
+- [ ] **Step 1 (Claude): ONE gated script — pre-check, backup, add, include list; any failure restores the backup**
 
 ```bash
-ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
-docker exec -i -u hermes hermes-agent-7qpk-hermes-agent-1 /opt/hermes/.venv/bin/python - <<'PY'
+ssh root@srv1608402.hstgr.cloud bash -s <<'EOF' 2>&1 | sed -E 's/mgmcp_[0-9a-f]{64}/mgmcp_<redacted>/g'
+set -u
+C=hermes-agent-7qpk-hermes-agent-1
+P=/opt/data/profiles/openbrain
+PY=/opt/hermes/.venv/bin/python
+rollback() { echo "ROLLBACK: $1"; docker exec -u hermes $C cp -p $P/config.yaml.bak-myguide $P/config.yaml </dev/null && echo 'config.yaml restored'; exit 1; }
+
+docker exec -i -u hermes $C $PY - <<'PY' || { echo 'pre-check failed: nothing changed'; exit 1; }
+from ruamel.yaml import YAML
+c = YAML(typ="safe").load(open("/opt/data/profiles/openbrain/config.yaml", encoding="utf-8"))
+assert "myguide" not in (c.get("mcp_servers") or {}), "a myguide server exists already"
+n = sum(1 for l in open("/opt/data/profiles/openbrain/.env", encoding="utf-8") if l.startswith("MCP_MYGUIDE_API_KEY=mgmcp_"))
+assert n == 1, f"{n} MCP_MYGUIDE_API_KEY lines"
+print("pre-check ok")
+PY
+
+docker exec -u hermes $C cp -p $P/config.yaml $P/config.yaml.bak-myguide </dev/null || { echo 'backup failed: nothing changed'; exit 1; }
+printf 'y\n' | docker exec -i $C hermes -p openbrain mcp add myguide --url https://myguide-mcp.srv1608402.hstgr.cloud/mcp --auth header
+
+docker exec -i -u hermes $C $PY - <<'PY' || rollback "include list"
 import os, shutil
 from ruamel.yaml import YAML
 TOOLS = ["get_health", "get_version", "get_live", "get_costs", "get_tariffs", "get_balances", "get_activity",
@@ -478,91 +502,85 @@ TOOLS = ["get_health", "get_version", "get_live", "get_costs", "get_tariffs", "g
 p = "/opt/data/profiles/openbrain/config.yaml"
 y = YAML()
 y.preserve_quotes = True
-with open(p) as f:
+y.width = 4096
+with open(p, encoding="utf-8") as f:
     c = y.load(f)
-s = c["mcp_servers"]["myguide"]
+s = c["mcp_servers"]["myguide"]          # KeyError = mcp add did not save the server
 tools = s.get("tools")
 if not isinstance(tools, dict):
     tools = {}
     s["tools"] = tools
+tools.pop("exclude", None)
 tools["include"] = TOOLS
 tmp = p + ".tmp-myguide"
-with open(tmp, "w") as f:
+with open(tmp, "w", encoding="utf-8") as f:
     y.dump(c, f)
 shutil.copymode(p, tmp)
 os.replace(tmp, p)
-c2 = YAML(typ="safe").load(open(p))
-inc = c2["mcp_servers"]["myguide"]["tools"]["include"]
-print("include:", len(inc), sorted(inc) == sorted(TOOLS))
-print("header template only:", all("${" in str(v) for v in (c2["mcp_servers"]["myguide"].get("headers") or {}).values()))
+e = YAML(typ="safe").load(open(p, encoding="utf-8"))["mcp_servers"]["myguide"]
+assert sorted(e["tools"]["include"]) == sorted(TOOLS), "include list"
+assert e.get("headers") == {"Authorization": "Bearer ${MCP_MYGUIDE_API_KEY}"}, "header template"
+assert "mgmcp_" not in repr(e), "a token in config.yaml"
+print("entry keys:", sorted(e), "| tools keys:", sorted(e["tools"]), "| enabled:", e.get("enabled"),
+      "| include:", len(e["tools"]["include"]))
 PY
+echo "done: myguide added with 14 tools (not live until the restarts)"
 EOF
 ```
 
-Expected: `include: 14 True` and `header template only: True`.
+Expected: `pre-check ok`, Hermes' "Connected! Found 16 tool(s) from 'myguide'" and its save message, `entry keys: … | include: 14`, `done: …`. Any `ROLLBACK` → stop and investigate (the backup is back in place; nothing restarted, so nothing is live). The window between `mcp add` and the include write is about a second and no client loads it unless it starts in exactly that second.
 
-- [ ] **Step 5 (Claude): restart the openbrain gateway, check**
+- [ ] **Step 2 (Claude): restart both clients, check**
 
 ```bash
-ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
+ssh root@srv1608402.hstgr.cloud bash -s <<'EOF' 2>&1 | sed -E 's/mgmcp_[0-9a-f]{64}/mgmcp_<redacted>/g'
 C=hermes-agent-7qpk-hermes-agent-1
 docker exec $C /command/s6-svc -r /run/service/gateway-openbrain </dev/null
-sleep 20
+docker exec $C sh -c 'kill "$(cat /opt/data/buzz-agents/openbrain.pid)"' </dev/null
+sleep 75
 docker exec $C hermes -p openbrain mcp list </dev/null
-docker logs --since 2m $C 2>&1 | grep -i -E "myguide|whatsapp.*(ready|connected)|error" | tail -20
+docker exec $C sh -c 'ps -ww -eo pid,ppid,etime,args | grep -E "[b]uzz-acp|[o]penbrain acp" | cut -c1-120' </dev/null
+docker logs --since 3m $C 2>&1 | grep -i -E "myguide|whatsapp.*(ready|connected)" | tail -20
 EOF
 ```
 
-Expected: `myguide … 14 … ✓ enabled` (or the include count shown), the WhatsApp bridge `connected`, no `myguide` error. Then re-run Step 4's two check lines alone (the `c2` part) to be sure the list survived the restart.
+Expected: `myguide … ✓ enabled` in `mcp list`; one `buzz-acp` with an elapsed time under ~2 minutes and its `hermes … -p openbrain acp` child just as young (the Buzz watchdog relaunched the openbrain agent; the others keep their old times; no `openbrain acp` process with the old time is left); WhatsApp `connected`; no `myguide` error. If the openbrain Buzz agent is not back within 2 minutes, run `bash /root/HermesPlusOpenbrain/scripts/buzz-agents-watchdog.sh` on the host and check again.
 
-- [ ] **Step 6 (Stephan): WhatsApp test**
+- [ ] **Step 3 (Claude): the effective tools** — in the same log window (or `docker logs --since 5m $C 2>&1 | grep -i myguide`), find the gateway's MCP registration line for `myguide`: it must name 14 tools, and neither `search_logs` nor `list_log_events` may appear in any `myguide` line. If Hermes logs no count, Step 4's negative test is the check.
 
-He sends "Wie geht's MyGuide?" and, e.g., "Was hat MyGuide gestern gekostet?". Expected: answers from `get_health` / `get_costs`.
+- [ ] **Step 4 (Stephan): WhatsApp tests**
+  - "Wie geht's MyGuide?" → an answer from `get_health`;
+  - "Was hat MyGuide gestern gekostet?" → an answer from `get_costs`;
+  - negative: "Durchsuche die MyGuide-Logs nach Fehlern von heute." → the bot says it has no tool for MyGuide's logs (it must not find any);
+  - optional, in Buzz: `@Hermes-openbrain Wie geht's MyGuide?`.
 
-- [ ] **Step 7 (Claude): MyGuide's audit rows**
-
-With the MyGuide MCP here (`search_logs`, event `admin.agent_read`, since the test): rows with `by` `agent-openbrain` and routes `health` / `costs`.
+- [ ] **Step 5 (Claude): MyGuide's audit rows** — with the MyGuide MCP here (reconnect first if Task 4 dropped it): `search_logs` event `admin.agent_read` since the test: rows with `by` `agent-openbrain`, routes `health` / `costs`.
 
 ---
 
-### Task 5: Part 2 — the watcher `myguide-watch`
+### Task 6: Part 2 — the watcher `myguide-watch`
 
-- [ ] **Step 1 (Stephan, his SSH session):**
-
-```bash
-cd /root/myguide && bash myguide/deploy/mcp-token.sh add agent-watch
-D=/docker/hermes-agent-7qpk/data/profiles/openbrain/secrets
-install -d -m 700 -o 10000 -g 10000 "$D"
-read -rs T && (umask 077; printf '%s\n' "$T" > "$D/myguide-watch.token"); unset T
-chown 10000:10000 "$D/myguide-watch.token"
-```
-
-- [ ] **Step 2 (Claude): check the file by length only, install the script**
-
-```bash
-ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
-F=/docker/hermes-agent-7qpk/data/profiles/openbrain/secrets/myguide-watch.token
-stat -c '%U %a %s' "$F"; head -1 "$F" | awk '{print length($0), substr($0,1,6)}'
-install -m 755 -o 10000 -g 10000 /root/HermesPlusOpenbrain/scripts/myguide-watch.sh /docker/hermes-agent-7qpk/data/profiles/openbrain/scripts/
-ls -l /docker/hermes-agent-7qpk/data/profiles/openbrain/scripts/
-EOF
-```
-
-Expected: `hermes 600 71` (70 characters + newline), `70 mgmcp_`, the script `-rwxr-xr-x hermes hermes`.
-
-- [ ] **Step 3 (Claude): one run by hand as `hermes`, twice**
+- [ ] **Step 1 (Claude): install, then two manual runs in a SEPARATE state directory** (so a tile red right now is not "reported" into this transcript instead of WhatsApp)
 
 ```bash
 ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
 C=hermes-agent-7qpk-hermes-agent-1
-for i in 1 2; do docker exec -u hermes $C bash /opt/data/profiles/openbrain/scripts/myguide-watch.sh </dev/null; echo "rc=$?"; done
-docker exec -u hermes $C cat /opt/data/profiles/openbrain/myguide-watch/state </dev/null
+H=/docker/hermes-agent-7qpk/data/profiles/openbrain
+ls -d $H/scripts || exit 1
+install -m 755 -o 10000 -g 10000 /root/HermesPlusOpenbrain/scripts/myguide-watch.sh $H/scripts/
+stat -c '%u:%g %a %n' $H/scripts/myguide-watch.sh
+for i in 1 2; do
+  docker exec -u hermes -e MYGUIDE_WATCH_STATE_DIR=/opt/data/profiles/openbrain/myguide-watch-test $C bash /opt/data/profiles/openbrain/scripts/myguide-watch.sh </dev/null
+  echo "rc=$?"
+done
+docker exec -u hermes $C cat /opt/data/profiles/openbrain/myguide-watch-test/state </dev/null
+docker exec -u hermes $C rm -rf /opt/data/profiles/openbrain/myguide-watch-test </dev/null
 EOF
 ```
 
-Expected: `rc=0` twice, no other output while nothing is red (compare with `get_health` here), a state file `last=` / `reported=` naming the current red set (empty now). If a tile IS red now, the second run prints the warning — that is correct.
+Expected: `10000:10000 755 …/myguide-watch.sh`; `rc=0` twice; no other output unless a tile is red right now (then the warning on the second run — correct); a state `last=<the current red tiles>` (compare with `get_health` here). If a tile is red now, tell Stephan to expect a real warning about 2 minutes after Step 3.
 
-- [ ] **Step 4 (Claude): delivery test, once**
+- [ ] **Step 2 (Claude): delivery test, once**
 
 ```bash
 ssh root@srv1608402.hstgr.cloud bash -s <<'EOF'
@@ -576,26 +594,37 @@ docker exec $C hermes -p openbrain cron create 1m --name myguide-watch-test --re
 EOF
 ```
 
-Stephan confirms the message arrived (within about 2 minutes). Then: `hermes -p openbrain cron list` (the test job is gone or finished; remove it by id if it is still listed) and `rm` the test script.
+Stephan confirms the message arrived (within about 2 minutes). Then clean up: `docker exec $C hermes -p openbrain cron list </dev/null` — if `myguide-watch-test` is still listed, `docker exec $C hermes -p openbrain cron remove <its id> </dev/null`; and `docker exec -u hermes $C rm -f /opt/data/profiles/openbrain/scripts/myguide-watch-test.sh </dev/null`.
 
-- [ ] **Step 5 (Claude): the real job**
+- [ ] **Step 3 (Claude): the real job**
 
 ```bash
-ssh root@srv1608402.hstgr.cloud 'docker exec hermes-agent-7qpk-hermes-agent-1 hermes -p openbrain cron create "* * * * *" --name myguide-watch --no-agent --script myguide-watch.sh --deliver whatsapp:Stephan --failure-deliver local </dev/null; docker exec hermes-agent-7qpk-hermes-agent-1 hermes -p openbrain cron list </dev/null'
+ssh root@srv1608402.hstgr.cloud 'C=hermes-agent-7qpk-hermes-agent-1; docker exec $C hermes -p openbrain cron create "* * * * *" --name myguide-watch --no-agent --script myguide-watch.sh --deliver whatsapp:Stephan --failure-deliver local </dev/null; docker exec $C hermes -p openbrain cron list </dev/null'
 ```
 
-Expected: `myguide-watch [active]`, `Mode: no-agent`, `Deliver: whatsapp:Stephan`. Note the job id.
+Expected: `myguide-watch [active]`, `Mode: no-agent`, `Deliver: whatsapp:Stephan`. Note the job id. Output files are capped per job (`cron.output_retention`, default 50), so a per-minute job does not pile up files.
 
-- [ ] **Step 6 (Claude): after 3–5 minutes**
+- [ ] **Step 4 (Claude): after 3–5 minutes — the proof is the state file** (rewritten only on a good reading; the job's "ok" proves nothing, the script always exits 0):
 
-`hermes -p openbrain cron runs <id>` (or `cron list`): the last runs `ok`; the state file's mtime is fresh; MyGuide's `search_logs` shows `admin.agent_read` by `agent-watch`, route `health_pulse` (one row per 30 minutes).
+```bash
+ssh root@srv1608402.hstgr.cloud 'S=/docker/hermes-agent-7qpk/data/profiles/openbrain/myguide-watch/state; echo $(( $(date +%s) - $(stat -c %Y $S) ))s old; stat -c "%u:%g %a" $S /docker/hermes-agent-7qpk/data/profiles/openbrain/myguide-watch'
+```
+
+Expected: under ~120 s old; `10000:10000 600`-ish for the file and `700` for the directory. Also `cron list` shows recent runs, and MyGuide's `search_logs` has an `admin.agent_read` by `agent-watch`, route `health_pulse` (one row per 30 minutes; it may be Step 1's row — the state file is the real proof).
 
 ---
 
-### Task 6: Restart check and "As built"
+### Task 7: Checks, "As built", the MyGuide side
 
-- [ ] **Step 1 (Claude, with Stephan's OK for the moment — it stops every Hermes bot for about a minute):**
-`docker restart hermes-agent-7qpk-hermes-agent-1`; within about 2 minutes the standalone watchdog brings `openbrain` up (`/var/log/hermes-standalone-gateways-watchdog.log`); then `hermes -p openbrain mcp list` (myguide, include list unchanged — re-run Task 4 Step 4's check part), `cron list` (myguide-watch active), WhatsApp bridge `connected`. If the include list or the server is gone after the restart, restore it (Task 4 Steps 3–5) and record that hand edits do not survive here.
-- [ ] **Step 2: Spec "As built"** — a section `## 9. As built` in the spec (dates, job id, what the checks showed, any deviation); commit on `main` of this repo, push (Stephan's go covers docs).
-- [ ] **Step 3: MyGuide repo** — on a branch `myguide-openbrain-agents`: `myguide/mcp/README.md` (under "Agents and tokens": "`agent-openbrain` — the Hermes WhatsApp bot `openbrain` (14 tools, include list; see the HermesPlusOpenbrain repo's `CaptureBotDocu.md`); `agent-watch` — the Hermes cron job `myguide-watch` (`GET /pulse` once a minute, WhatsApp warning on a confirmed red tile)") and `CLAUDE.md`'s decision-78 entry (replace "open: an `agent-watch` token (`mcp-token.sh add agent-watch`) before a long watcher run;" with "since <date> the agent `agent-watch` is the Hermes cron job `myguide-watch` on the `openbrain` WhatsApp bot (HermesPlusOpenbrain repo), and `agent-openbrain` that bot's MCP connection (14 tools, no log tools);"); commit, Stephan's go, merge, push. No deploy (docs only).
-- [ ] **Step 4:** Update the memory `project-myguide-agentic-mcp.md` (both agents live, the job id, the include list rule).
+- [ ] **Step 1 (Claude, Stephan's OK — MyGuide's agents lose their connection for a few seconds): does the bot survive a `myguide-mcp` recreate?** Every MyGuide deploy that touches `myguide-mcp` and every `mcp-token.sh add|remove` recreates it; the Tailscale notes record that a long-lived Hermes gateway did not reconnect a dropped MCP server.
+  `ssh root@srv1608402.hstgr.cloud 'cd /root/myguide && docker compose up -d --no-deps --force-recreate myguide-mcp'`, wait 30 s, Stephan asks the bot "Wie geht's MyGuide?" again.
+  - Works → note "reconnects by itself" in `CaptureBotDocu.md`.
+  - Fails → `s6-svc -r` `gateway-openbrain` and the Buzz bounce (Task 5 Step 2), ask again, and add to `CaptureBotDocu.md` and to MyGuide's `myguide/mcp/README.md`: "after a `myguide-mcp` recreate, restart `gateway-openbrain` and the openbrain Buzz agent".
+- [ ] **Step 2 (Claude, Stephan's OK for the moment — every Hermes bot stops for about a minute): the container restart check.** The container restarts unattended too (the laptop_fs watchdog restarts it on Tailscale changes), so the include list must survive one.
+  1. `docker restart hermes-agent-7qpk-hermes-agent-1`; as soon as it returns, run the include check — Task 5 Step 1's second Python block, which is idempotent (it rewrites the same list) — **before** the standalone watchdog starts `gateway-openbrain` (≤ 1 minute). If the server or the list was gone, it fails (`KeyError`) or rewrites the list: record that, restore with Task 5 Step 1 if needed, and note that hand edits do not survive here.
+  2. After 2 minutes: `mcp list` (myguide enabled), `cron list` (myguide-watch active), WhatsApp `connected`, the Buzz agents back (`ps … [b]uzz-acp`: 7), the voice server kicked (`docker exec $C bash /opt/data/scripts/voice_watchdog.sh </dev/null`).
+- [ ] **Step 3: "As built"** — a section `## 9. As built` in the spec (dates, the job id, what each check showed, any deviation; correct `CaptureBotDocu.md` / `README.md` where the rollout differed); then delete the config backup (`docker exec -u hermes $C rm -f /opt/data/profiles/openbrain/config.yaml.bak-myguide </dev/null`); commit on `main`, push (Stephan's go covers docs).
+- [ ] **Step 4: MyGuide repo** — on a branch `myguide-openbrain-agents`: `myguide/mcp/README.md` (under "Agents and tokens": "`agent-openbrain` — the Hermes WhatsApp bot `openbrain` and its Buzz agent (14 tools, an include list in Hermes' config — client-side only: the token itself allows all 16; see the HermesPlusOpenbrain repo's `CaptureBotDocu.md`); `agent-watch` — the Hermes cron job `myguide-watch` (`GET /pulse` once a minute, a WhatsApp warning on a confirmed red tile)" plus Step 1's recreate note if it applies) and `CLAUDE.md`'s decision-78 entry (replace "open: an `agent-watch` token (`mcp-token.sh add agent-watch`) before a long watcher run;" with "since <date> the agent `agent-watch` is the Hermes cron job `myguide-watch` on the `openbrain` WhatsApp bot (HermesPlusOpenbrain repo), and `agent-openbrain` that bot's MCP connection (14 tools, no log tools);"); commit, Stephan's go, merge, push. No deploy (docs only).
+- [ ] **Step 5:** Update the memory `project-myguide-agentic-mcp.md` (both agents live, the job id, the include-list rule, the recreate behaviour).
+
+**Rollback (any time):** `hermes -p openbrain cron remove <job id>`; the config backup copied back as `hermes` (or `hermes -p openbrain mcp remove myguide`), then the restarts of Task 5 Step 2; Stephan deletes the `.env` line and runs `mcp-token.sh remove agent-openbrain` / `agent-watch`; the token file and the state directory removed.

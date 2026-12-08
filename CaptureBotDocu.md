@@ -142,7 +142,8 @@ Spec: [`docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md`](docs/
   `MCP_MYGUIDE_API_KEY`; `config.yaml` holds only `Bearer ${MCP_MYGUIDE_API_KEY}`. **Include list of 14 tools**
   (`mcp_servers.myguide.tools.include`): everything but `search_logs` and `list_log_events`, whose rows carry request
   paths anyone can write — and this bot can run shell commands with Docker's socket. A tool MyGuide adds later stays
-  off until it is added to the list.
+  off until it is added to the list. The Buzz agent `Hermes-openbrain` (same profile) gets the same tools. The list
+  is client-side only: the token itself allows all 16 on MyGuide's side.
 - **Cron `myguide-watch`** (`* * * * *`, `--no-agent`, `--deliver whatsapp:Stephan`, `--failure-deliver local`):
   `scripts/myguide-watch.sh` from this repo, copied to the profile's `scripts/`. It reads MyGuide's `GET /pulse` with
   the agent `agent-watch`'s token (`/opt/data/profiles/openbrain/secrets/myguide-watch.token`, mode 600) and keeps

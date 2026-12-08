@@ -2,8 +2,8 @@
 # myguide-watch — a Hermes no-agent cron job on the `openbrain` profile (spec
 # docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md §3).
 # Reads MyGuide's health pulse once. Prints a WhatsApp warning only when a red
-# tile is confirmed (the same red set on two readings in a row) and was not
-# reported yet; prints nothing otherwise. Always exits 0: Hermes delivers
+# tile is confirmed (red on two readings in a row, each tile on its own) and was
+# not reported yet; prints nothing otherwise. Always exits 0: Hermes delivers
 # stdout verbatim, and empty stdout is silent.
 set -u
 

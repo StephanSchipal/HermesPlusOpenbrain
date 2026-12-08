@@ -32,6 +32,12 @@ and `…/2026-12-08-myguide-health-pulse-design.md`.
   `MCP_<NAME>_API_KEY` when it is set (no prompt) and stores only the template
   `Authorization: Bearer ${MCP_<NAME>_API_KEY}` in `config.yaml`. `mcp_servers.<name>.tools.include` is a whitelist
   of exact names or globs (`tools/mcp_tool_registration.py`).
+- **A second client of the profile:** the Buzz agent `Hermes-openbrain` (`buzz-acp` → `hermes -p openbrain acp`,
+  permission mode `dont-ask`, answers its owner only) loads the same MCP servers as the WhatsApp gateway, with the
+  same model (`anthropic` `claude-sonnet-5-5`). Both load MCP servers when they start.
+- **Unattended restarts happen:** the laptop_fs watchdog restarts the container on Tailscale changes (all Buzz
+  agents were 52 minutes old at 2026-12-08 ~18:45). Whatever is in `config.yaml` at a start is what goes live.
+- **Cron output files** are capped per job (`cron.output_retention`, default 50): a per-minute job does not pile up.
 - **Reachable:** from the container, `https://myguide-mcp.srv1608402.hstgr.cloud/pulse` answers `401` without a token.
 - **The bot's power:** on WhatsApp `openbrain` has the terminal, code execution, file and browser tools; the container
   mounts `/var/run/docker.sock` read-write and `hermes` is in the group `hostdocker` — i.e. control of every container
@@ -56,6 +62,11 @@ and `…/2026-12-08-myguide-health-pulse-design.md`.
   strings) tell the model enough.
 - **Cost:** the 14 tool schemas join every WhatsApp turn's prompt; with `cache_ttl: 1h` they are mostly cache reads.
   The GUI Cost page shows the effect (per-bot view).
+- **The Buzz agent too:** `Hermes-openbrain` in Buzz gets the same 14 tools (its answers go to the Buzz channel,
+  owner-only). Accepted with the WhatsApp bot; both restart after the server is added (plan Task 5 Step 2).
+- **Client-side only:** the include list is Hermes' config; the `agent-openbrain` token itself allows all 16 tools on
+  MyGuide's side, and the bot (uid `hermes`, with a terminal) can read both tokens. The list closes the log-row
+  injection path for the model; a hard boundary would need per-agent tool scopes in MyGuide (not now).
 - **Persistence:** the README's Phase 5 note says a hand edit of `mcp_servers` once did not survive a container
   restart; the include list is therefore checked after a gateway restart AND after a container restart (§5).
 
@@ -135,49 +146,34 @@ a VPS or Hermes outage, a broken WhatsApp link or an unreadable pulse stays sile
   them by length and prefix only.
 - **Data:** the bot gets MyGuide operations data — counts, costs, codes, ids, setting values, testers' entries; no
   user name, email, PLZ or user text (MyGuide's MCP filters them). It goes to the bot's model provider (Anthropic,
-  `claude-sonnet-5-5`) and into the WhatsApp self-chat. The watcher sends only tile keys and counts.
+  `claude-sonnet-5-5`), into the WhatsApp self-chat and, through the Buzz agent, into Stephan's Buzz channel. The watcher sends only tile keys and counts.
 
 ## 5. Rollout
 
-Who does what — **S** = Stephan in his own SSH session (tokens), **C** = Claude.
+The commands, expected outputs and checks are in the plan (`docs/superpowers/plans/2026-12-08-myguide-on-openbrain.md`,
+Tasks 3–7); the order and the rules:
 
-1. **C:** script, tests and docs on the branch; review; Stephan's go; merge, push; `git pull` in
-   `/root/HermesPlusOpenbrain` on the VPS.
-2. **S:** `cd /root/myguide && bash myguide/deploy/mcp-token.sh add agent-openbrain`, then (host, hidden prompt; the
-   key must not exist yet):
-   ```
-   E=/docker/hermes-agent-7qpk/data/profiles/openbrain/.env
-   grep -q '^MCP_MYGUIDE_API_KEY=' "$E" && echo 'key exists' || { read -rs T && printf 'MCP_MYGUIDE_API_KEY=%s\n' "$T" >> "$E"; unset T; }
-   ```
-3. **C:** `hermes -p openbrain mcp add myguide --url https://myguide-mcp.srv1608402.hstgr.cloud/mcp --auth header`
-   (answer the tool question so nothing extra is enabled), then set `mcp_servers.myguide.tools.include` to the 14
-   names (Hermes' own `config set` if it takes a list, else a guarded edit of `config.yaml` that touches only that
-   key), restart `gateway-openbrain` (`/command/s6-svc -r /run/service/gateway-openbrain`), and check
-   `hermes -p openbrain mcp list` (`myguide`, 14 tools) and the include list.
-4. **S:** on WhatsApp "Wie geht's MyGuide?" → an answer from `get_health`; MyGuide's Logs page shows
-   `admin.agent_read` by `agent-openbrain`.
-5. **S:** `bash myguide/deploy/mcp-token.sh add agent-watch`, then (host, hidden prompt):
-   ```
-   D=/docker/hermes-agent-7qpk/data/profiles/openbrain/secrets
-   install -d -m 700 -o 10000 -g 10000 "$D"
-   read -rs T && (umask 077; printf '%s\n' "$T" > "$D/myguide-watch.token"); unset T
-   chown 10000:10000 "$D/myguide-watch.token"
-   ```
-6. **C:** copy `scripts/myguide-watch.sh` to `/docker/hermes-agent-7qpk/data/profiles/openbrain/scripts/` (owner
-   10000, mode 755); run it once by hand as `hermes` (`docker exec -u hermes … bash …/myguide-watch.sh`): it must
-   print nothing (no red tile now) or the warning, and leave a state file; check the token file by length only.
-7. **C:** a one-off delivery test: a tiny script `myguide-watch-test.sh` printing
-   `MyGuide 🔴 Test: so sieht eine Warnung aus.` as a no-agent job with `--repeat 1` to `whatsapp:Stephan`; **S**
-   confirms the message arrived; the test script is removed.
-8. **C:** create the cron job (§3.1); `hermes -p openbrain cron list` shows it active, no-agent; after a few minutes
-   its last runs are `ok` and MyGuide's Logs show `admin.agent_read` by `agent-watch` (one per 30 minutes).
-9. **C:** a container restart check at a quiet moment (Stephan's OK; it briefly stops every Hermes bot): afterwards
-   the include list, the cron job and the gateway are back (the standalone watchdog brings `openbrain` up within a
-   minute).
+1. **Merge** (Stephan's go), `git pull` in `/root/HermesPlusOpenbrain` on the VPS.
+2. **Tokens, Stephan, back to back:** `mcp-token.sh add agent-openbrain` → `MCP_MYGUIDE_API_KEY` appended to the
+   profile `.env`; `mcp-token.sh add agent-watch` → the token file. Each paste goes through `read -rs` and is
+   written only when it matches `^mgmcp_[0-9a-f]{64}$`; the `.env` append adds a missing final newline first. Both
+   adds recreate `myguide-mcp` before the bot connects. Claude checks the results by count, length, prefix, owner
+   and mode only.
+3. **The server, Claude, ONE gated script:** a pre-check (no `myguide` server yet, exactly one key line), a backup
+   of `config.yaml`, `hermes mcp add … --auth header` (answering `y`), at once the include list written with Hermes'
+   own `ruamel.yaml` (as `hermes`, atomic, the header template and the absence of any token asserted); any failure
+   restores the backup. Nothing is live until the WhatsApp gateway and the openbrain Buzz agent restart.
+4. **Restart both clients**, check `mcp list`, the effective tools (14; the two log tools absent), Stephan's
+   WhatsApp tests (two positive, one negative: no log tool), MyGuide's audit rows by `agent-openbrain`.
+5. **The watcher:** the script installed; two manual runs as `hermes` in a separate state directory (so a tile red
+   now still reaches WhatsApp), then removed; a one-off delivery test (`--repeat 1`) Stephan confirms; the real job
+   (§3.1); proof = a state file rewritten within the last ~2 minutes.
+6. **Checks:** does the bot survive a `myguide-mcp` recreate (else: restart the clients after one, documented); a
+   container restart with the include list checked before the gateway is back; "As built"; the MyGuide repo's docs.
 
-**Rollback:** `hermes -p openbrain cron remove <job id>`; `hermes -p openbrain mcp remove myguide` and the `.env`
-line deleted by Stephan; `mcp-token.sh remove agent-openbrain` / `agent-watch`; the token file and the state
-directory removed.
+**Rollback:** `hermes -p openbrain cron remove <job id>`; the `config.yaml` backup back (or `mcp remove myguide`) and
+the two clients restarted; Stephan deletes the `.env` line and runs `mcp-token.sh remove agent-openbrain` /
+`agent-watch`; the token file and the state directory removed.
 
 ## 6. Tests
 
