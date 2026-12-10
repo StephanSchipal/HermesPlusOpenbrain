@@ -19,8 +19,9 @@ REAL_MV=$(command -v mv)
 # stub curl: records its arguments (every call in curl.args, the MCP calls also
 # in hcurl.args) and stdin; answers the MCP URL from hbody/hcode, anything else
 # from body/code, then the HTTP code after a newline (what `-w '\n%{http_code}'`
-# does); while curl.fail (pulse) or hcurl.fail (MCP) exists it exits with the
-# code written in it, 28 (a timeout) when the file is empty
+# does); while curl.fail (pulse) or hcurl.fail (MCP) exists it prints the same
+# answer, then exits with the code written in it, 28 (a timeout) when the file
+# is empty: only the exit status tells the script that the call failed
 cat > "$TMP/bin/curl" <<'STUBEOF'
 #!/bin/sh
 p=
@@ -28,12 +29,12 @@ case "$*" in *mcp.example*) p=h ;; esac
 printf '%s\n' "$*" >> "$STUB/curl.args"
 [ -n "$p" ] && printf '%s\n' "$*" >> "$STUB/hcurl.args"
 cat > "$STUB/${p}curl.stdin"
+cat "$STUB/${p}body"
+printf '\n%s' "$(cat "$STUB/${p}code")"
 if [ -f "$STUB/${p}curl.fail" ]; then
   rc=$(cat "$STUB/${p}curl.fail")
   exit "${rc:-28}"
 fi
-cat "$STUB/${p}body"
-printf '\n%s' "$(cat "$STUB/${p}code")"
 STUBEOF
 # stub flock: records its arguments; "held" while $STUB/flock.held exists
 cat > "$TMP/bin/flock" <<'STUBEOF'
@@ -295,6 +296,15 @@ grep -qx 'fail=1' "$STATE" && grep -qx "since=$T0" "$STATE" && grep -qx 'down=' 
 # 08 is eight, not an octal error: the ninth failure sends the message
 printf 'last=\nreported=\nfail=08\nsince=%s\ndown=\n' "$T0" > "$STATE"
 warns "$(downmsg 'HTTP 502')" 502 x
+# a fail= of 13 digits reads as the default (more could overflow bash's arithmetic): one failure, silent
+printf 'last=\nreported=\nfail=0000000000009\nsince=\ndown=\n' > "$STATE"
+silent 502 x
+grep -qx 'fail=1' "$STATE" && grep -qx "since=$T0" "$STATE" \
+  || fail "a 13-digit fail= not read as the default: $(cat "$STATE")"
+# an empty since= with down= set reads as down: the back message names down's time
+printf 'last=\nreported=\nfail=7\nsince=\ndown=%s\n' "$((T0 + 120))" > "$STATE"
+at 18
+warns "MyGuide ✅ wieder erreichbar (nicht erreichbar von 10.12. 14:05 bis 10.12. 14:21)${NL}https://health.example/" 200 "$GREEN"
 
 # a failed state write sends nothing; the message comes with the next run (down and back)
 rm -rf "$TMP/state"; at 0
@@ -349,6 +359,20 @@ if command -v jq >/dev/null 2>&1; then
   rm -rf "$TMP/state"
   silent 200 "$R1"
   warns "MyGuide 🔴 rot: overpass (1 rot, 3 gelb)${NL}• Over pass: 1 2 – a b c${NL}https://health.example/" 200 "$R1"
+
+  # no value, an empty one or one of spaces only: no ": "
+  for v in '' ',"value":""' ',"value":"  "'; do
+    health_answer "[{\"key\":\"overpass\",\"label\":\"Overpass\",\"state\":\"error\"$v,\"detail\":\"kein Container\"}]"
+    rm -rf "$TMP/state"
+    silent 200 "$R1"
+    warns "MyGuide 🔴 rot: overpass (1 rot, 3 gelb)${NL}• Overpass – kein Container${NL}https://health.example/" 200 "$R1"
+  done
+
+  # each part is trimmed
+  health_answer '[{"key":"overpass","label":" \tOverpass ","state":"error","value":" Daten alt  "}]'
+  rm -rf "$TMP/state"
+  silent 200 "$R1"
+  warns "MyGuide 🔴 rot: overpass (1 rot, 3 gelb)${NL}• Overpass: Daten alt${NL}https://health.example/" 200 "$R1"
 
   # get_health fails in any way: the warning without detail lines
   no_details() { rm -rf "$TMP/state"; silent 200 "$R1"; warns "$W1" 200 "$R1"; }

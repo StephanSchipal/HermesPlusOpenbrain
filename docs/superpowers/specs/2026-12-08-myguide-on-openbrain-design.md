@@ -277,7 +277,9 @@ old two-line file works):
 | `since=<epoch>` | the time of the first of them | empty |
 | `down=<epoch>` | when the "nicht erreichbar" message was sent | empty |
 
-The values must be `^[0-9]+$`; anything else reads as the default. The file is still written through a temp file and
+The values must be `^[0-9]{1,12}$` (a longer value would overflow bash's arithmetic; `08` is eight); anything else
+reads as the default. A `since` that is empty while `down` is set reads as `down` (only a damaged file has that;
+it keeps the back message's „von …“ from being empty). The file is still written through a temp file and
 `mv` before anything is printed; a failed write prints nothing.
 
 ### 10.3 The rules
@@ -325,12 +327,12 @@ with a `tiles` list counts; `jq` reads it. For each key of `R`, in the pulse's o
 one line:
 
 ```
-• <label>: <value>[ · <extra>][ – <detail>]
+• <label>[: <value>][ · <extra>][ – <detail>]
 ```
 
-`label` falls back to the key; `extra` and `detail` only when they are non-empty strings; every control character
-(also the line break in `extra`) becomes one space and runs of spaces become one; a line longer than 200 characters is
-cut to 199 and `…`. A key whose tile is missing gives no line. The lines go between the message's first line and the
+Each part is cleaned: every control character (also the line break in `extra`) becomes one space, runs of spaces
+become one, leading and trailing spaces are dropped. `label` falls back to the key; `value`, `extra` and `detail` only
+when they are strings that are not empty after cleaning; a line longer than 200 characters is cut to 199 and `…`. A key whose tile is missing gives no line. The lines go between the message's first line and the
 link:
 
 ```
@@ -362,12 +364,13 @@ with `MYGUIDE_WATCH_TZ=UTC` and a fixed `MYGUIDE_WATCH_NOW`.
 - three failed readings, then a reading → silent, `fail=0`; the next streak needs five again;
 - a held lock and an unusable state directory count no failure;
 - a failed reading leaves `last=` and `reported=` unchanged;
-- an old two-line state file still works; malformed `fail=` / `since=` / `down=` read as defaults;
+- an old two-line state file still works; malformed `fail=` / `since=` / `down=` read as defaults (also a
+  13-digit `fail=`); `fail=08` is eight; an empty `since=` with `down=` set reads as `down`;
 - a failed state write: no message (also for the down and back messages), the warning comes with the next run;
 - the back message and a red warning in one run: both, back first, one empty line between;
 - details: the red warning gets one `•` line per red key in the pulse's order (label, value, extra with its line break
-  as a space, detail); a key without a tile gets none; a label missing → the key; a line over 200 characters is cut
-  with `…`; control characters become spaces;
+  as a space, detail); a key without a tile gets none; a label missing → the key; an empty or missing value → no
+  `: `; parts trimmed; a line over 200 characters is cut with `…`; control characters become spaces;
 - details fail → the warning without them: HTTP 500, curl exit 28, `isError: true`, a JSON-RPC `error`, broken JSON,
   `text` not JSON, no `tiles`;
 - `get_health` is called only when a red warning is due: never on a silent run, a down or a back message;
