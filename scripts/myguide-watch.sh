@@ -15,18 +15,22 @@ STATE_DIR=${MYGUIDE_WATCH_STATE_DIR:-/opt/data/profiles/openbrain/myguide-watch}
 HEALTH_URL=${MYGUIDE_HEALTH_URL:-https://myguide-admin.srv1608402.hstgr.cloud/}
 WATCH_TZ=${MYGUIDE_WATCH_TZ:-Europe/Vienna}
 FAIL_AFTER=5
-LINE_RE='^[0-9]+,[0-9]+,[0-9]+ [0-9a-f]{8}( (red|yellow|grey)=[a-z0-9_:.-]+(,[a-z0-9_:.-]+)*)*$'
+LINE_RE='^[0-9]{1,6},[0-9]{1,6},[0-9]{1,6} [0-9a-f]{8}( (red|yellow|grey)=[a-z0-9_:.-]+(,[a-z0-9_:.-]+)*)*$'
 TOKEN_RE='^mgmcp_[0-9a-f]{64}$'
 NUM_RE='^[0-9]{1,12}$'
+KEYS_RE='^([a-z0-9_:.-]+(,[a-z0-9_:.-]+)*)?$'
 HEALTH_CALL='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_health","arguments":{}}}'
 NL=$'\n'
 
-# get_health's answer -> one line per key of $keys (the pulse's red keys, in its
-# order): "• label: value · extra – detail" (spec §10.4); an error on any other shape
+# get_health's answer (its first JSON document only, jq -n) -> one line per key
+# of $keys (the pulse's red keys, in its order): "• label: value · extra –
+# detail" (spec §10.4, §10.4.1); an error on any other shape
 DETAILS_JQ='
-def clean: gsub("[[:cntrl:]]"; " ") | gsub(" +"; " ") | sub("^ "; "") | sub(" $"; "");
+def clean: gsub("[[:cntrl:]\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069]"; " ")
+  | gsub(" +"; " ") | sub("^ "; "") | sub(" $"; "");
 def part(f): if (f | type) == "string" then (f | clean) else "" end;
-if .result.isError == true then error("tool error") else . end
+input
+| if .result.isError == true then error("tool error") else . end
 | (.result.content[0].text | fromjson | .tiles) as $tiles
 | if ($tiles | type) != "array" then error("no tiles") else . end
 | ($keys | split(","))[] as $key
@@ -50,12 +54,13 @@ details() {
   command -v jq >/dev/null 2>&1 || return 0
   local out code lines
   out=$(printf 'header = "Authorization: Bearer %s"\n' "$1" \
-    | curl -q -sS --proto =https --max-time 15 -K - \
+    | curl -q -sS --proto =https --max-time 15 --max-filesize 1000000 -K - \
         -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
         --data "$HEALTH_CALL" -w '\n%{http_code}' -- "$MCP_URL" 2>/dev/null) || return 0
   code=${out##*"$NL"}
   [ "$code" = 200 ] || return 0
-  lines=$(printf '%s' "${out%"$NL"*}" | jq -r --arg keys "$2" "$DETAILS_JQ" 2>/dev/null) || return 0
+  lines=$(printf '%s' "${out%"$NL"*}" 2>/dev/null \
+    | jq -n -r --arg keys "$2" "$DETAILS_JQ" 2>/dev/null) || return 0
   [ -n "$lines" ] && printf '%s\n' "$lines"
   return 0
 }
@@ -72,16 +77,20 @@ watch() {
   # the state (spec §3.2 step 5, §10.2)
   local state="$STATE_DIR/state" last="" reported="" fail="" since="" down="" l
   if [ -r "$state" ]; then
-    while IFS= read -r l; do
-      case $l in
-        last=*) last=${l#last=} ;;
-        reported=*) reported=${l#reported=} ;;
-        fail=*) fail=${l#fail=} ;;
-        since=*) since=${l#since=} ;;
-        down=*) down=${l#down=} ;;
-      esac
-    done < "$state"
+    {
+      while IFS= read -r l; do
+        case $l in
+          last=*) last=${l#last=} ;;
+          reported=*) reported=${l#reported=} ;;
+          fail=*) fail=${l#fail=} ;;
+          since=*) since=${l#since=} ;;
+          down=*) down=${l#down=} ;;
+        esac
+      done < "$state"
+    } 2>/dev/null
   fi
+  [[ $last =~ $KEYS_RE ]] || last=""
+  [[ $reported =~ $KEYS_RE ]] || reported=""
   if [[ $fail =~ $NUM_RE ]]; then fail=$((10#$fail)); else fail=0; fi
   [[ $since =~ $NUM_RE ]] || since=""
   [[ $down =~ $NUM_RE ]] || down=""
@@ -95,12 +104,14 @@ watch() {
     why="Token fehlt oder ungültig"
   else
     out=$(printf 'header = "Authorization: Bearer %s"\n' "$token" \
-      | curl -q -sS --proto =https --max-time 10 -K - -w '\n%{http_code}' -- "$PULSE_URL" 2>/dev/null)
+      | curl -q -sS --proto =https --max-time 10 --max-filesize 8192 -K - -w '\n%{http_code}' -- "$PULSE_URL" \
+          2>/dev/null)
     rc=$?
     code=${out##*"$NL"}
     line=${out%"$NL"*}
     line=${line%"$NL"}
     if [ "$rc" -eq 28 ]; then why="Zeitüberschreitung"
+    elif [ "$rc" -eq 63 ]; then why="ungültige Antwort"
     elif [ "$rc" -ne 0 ]; then why="keine Verbindung"
     elif [[ ! $code =~ ^[0-9]{3}$ ]]; then why="ungültige Antwort"
     elif [ "$code" != 200 ]; then why="HTTP $code"
@@ -148,9 +159,11 @@ watch() {
     last=$red
   fi
 
-  printf 'last=%s\nreported=%s\nfail=%s\nsince=%s\ndown=%s\n' "$last" "$reported" "$fail" "$since" "$down" \
-    > "$state.tmp.$$" 2>/dev/null \
-    && mv -f "$state.tmp.$$" "$state" 2>/dev/null || { rm -f "$state.tmp.$$"; return 0; }
+  # never stderr (spec §10.4.1): a failing redirection reports to the stderr of
+  # its enclosing group, so the group's stderr is /dev/null
+  { printf 'last=%s\nreported=%s\nfail=%s\nsince=%s\ndown=%s\n' "$last" "$reported" "$fail" "$since" "$down" \
+      > "$state.tmp.$$"; } 2>/dev/null \
+    && mv -f "$state.tmp.$$" "$state" 2>/dev/null || { rm -f "$state.tmp.$$" 2>/dev/null; return 0; }
   [ -n "$message" ] && printf '%s\n' "$message"
   return 0
 }

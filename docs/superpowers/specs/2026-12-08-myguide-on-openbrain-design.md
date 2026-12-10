@@ -279,7 +279,8 @@ old two-line file works):
 
 The values must be `^[0-9]{1,12}$` (a longer value would overflow bash's arithmetic; `08` is eight); anything else
 reads as the default. A `since` that is empty while `down` is set reads as `down` (only a damaged file has that;
-it keeps the back message's „von …“ from being empty). The file is still written through a temp file and
+it keeps the back message's „von …“ from being empty). `last=` and `reported=` must be a comma list of pulse keys
+(`^([a-z0-9_:.-]+(,[a-z0-9_:.-]+)*)?$`), else they read as empty. The file is still written through a temp file and
 `mv` before anything is printed; a failed write prints nothing.
 
 ### 10.3 The rules
@@ -345,6 +346,18 @@ Anything else — curl fails, another HTTP code, an error answer, broken JSON, n
 detail lines, as before. A failed `get_health` is no failed reading (the pulse was read). Each red warning writes one
 more `admin.agent_read` row (route `health`, by `agent-watch`) in MyGuide's audit log.
 
+### 10.4.1 Hardening (code review, 2026-12-10)
+
+- The pulse line's three counts are at most 6 digits: `LINE_RE` starts `^[0-9]{1,6},[0-9]{1,6},[0-9]{1,6} ` (this
+  replaces §3.2's `[0-9]+`; MyGuide's own check bounds them far lower).
+- Both curls get `--max-filesize`: 8192 bytes for the pulse, 1000000 for `get_health`. curl exit 63 (too large) on the
+  pulse is the reason `ungültige Antwort`.
+- `jq` reads only the first JSON document of the answer (`jq -n … 'input | …'`).
+- Cleaning also turns U+2028, U+2029, U+200B–U+200F, U+202A–U+202E and U+2066–U+2069 (line/paragraph separators,
+  zero-width and direction marks) into a space.
+- A run never writes to stderr (Hermes captures it): every redirection that can fail is inside a group whose stderr
+  goes to `/dev/null`.
+
 ### 10.5 Security and privacy
 
 The token rules of §3.2 hold for both calls (never an argument; a test checks both). The message now also carries the
@@ -376,6 +389,11 @@ with `MYGUIDE_WATCH_TZ=UTC` and a fixed `MYGUIDE_WATCH_NOW`.
 - `get_health` is called only when a red warning is due: never on a silent run, a down or a back message;
 - the MCP call: the token only in stdin (never an argument), `-q` first, `--proto =https`, `--max-time 15`, the exact
   JSON body, both headers, the MCP URL, no `--compressed`;
+- the hardening of §10.4.1: a 7-digit count is no reading; curl exit 63 → `ungültige Antwort`; `--max-filesize 8192` /
+  `1000000` on the right call; two JSON documents give each detail line once; U+2028 / U+202E / U+200B become spaces;
+  `last=*` or `reported=*` in the state read as empty; no case writes to stderr;
+- the pulse call and the MCP call are checked from their own argument files (an MCP call must not hide a missing
+  `--proto =https` or `-K -` on the pulse call), and the stub records stdin only for a call with `-K -`;
 - every existing test keeps passing, except "a failed reading leaves the state file unchanged", which now checks
   `last=` and `reported=` only.
 

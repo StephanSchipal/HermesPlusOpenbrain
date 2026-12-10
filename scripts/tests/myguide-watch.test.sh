@@ -16,19 +16,29 @@ export STUB
 mkdir -p "$TMP/bin" "$TMP/secrets"
 REAL_MV=$(command -v mv)
 
-# stub curl: records its arguments (every call in curl.args, the MCP calls also
-# in hcurl.args) and stdin; answers the MCP URL from hbody/hcode, anything else
-# from body/code, then the HTTP code after a newline (what `-w '\n%{http_code}'`
-# does); while curl.fail (pulse) or hcurl.fail (MCP) exists it prints the same
-# answer, then exits with the code written in it, 28 (a timeout) when the file
-# is empty: only the exit status tells the script that the call failed
+# stub curl: records its arguments (every call in curl.args, the pulse calls
+# also in pcurl.args, the MCP calls in hcurl.args) and, only when `-K -` is
+# among them, its stdin (else an empty file); answers the MCP URL from
+# hbody/hcode, anything else from body/code, then the HTTP code after a newline
+# (what `-w '\n%{http_code}'` does); while curl.fail (pulse) or hcurl.fail (MCP)
+# exists it prints the same answer, then exits with the code written in it, 28
+# (a timeout) when the file is empty: only the exit status tells the script
+# that the call failed
 cat > "$TMP/bin/curl" <<'STUBEOF'
 #!/bin/sh
 p=
 case "$*" in *mcp.example*) p=h ;; esac
 printf '%s\n' "$*" >> "$STUB/curl.args"
-[ -n "$p" ] && printf '%s\n' "$*" >> "$STUB/hcurl.args"
-cat > "$STUB/${p}curl.stdin"
+if [ -n "$p" ]; then printf '%s\n' "$*" >> "$STUB/hcurl.args"
+else printf '%s\n' "$*" >> "$STUB/pcurl.args"; fi
+k=
+prev=
+for a in "$@"; do
+  [ "$prev" = -K ] && [ "$a" = - ] && k=1
+  prev=$a
+done
+if [ -n "$k" ]; then cat > "$STUB/${p}curl.stdin"
+else : > "$STUB/${p}curl.stdin"; cat > /dev/null; fi
 cat "$STUB/${p}body"
 printf '\n%s' "$(cat "$STUB/${p}code")"
 if [ -f "$STUB/${p}curl.fail" ]; then
@@ -72,21 +82,24 @@ NL='
 STATE="$TMP/state/state"
 
 fail() { echo "FAIL: $*"; exit 1; }
-# poll CODE BODY: one run with that answer; OUT = its stdout. An empty BODY is an empty body.
+# poll CODE BODY: one run with that answer; OUT = its stdout. An empty BODY is an
+# empty body. Every run: exit 0 and nothing on stderr (Hermes captures it).
 poll() {
   printf '%s' "$1" > "$TMP/code"
   if [ -z "$2" ]; then : > "$TMP/body"
   elif [ -n "${RAW:-}" ]; then printf '%s' "$2" > "$TMP/body"
   else printf '%s\n' "$2" > "$TMP/body"; fi
   set +e
-  OUT=$($WATCH)
+  OUT=$($WATCH 2>"$TMP/err")
   RC=$?
   set -e
   [ "$RC" -eq 0 ] || fail "exit code $RC for '$2'"
+  [ ! -s "$TMP/err" ] || fail "stderr for '$2': $(cat "$TMP/err")"
 }
 silent() { poll "$1" "$2"; [ -z "$OUT" ] || fail "expected silence for '$2', got: $OUT"; }
 warns() { poll "$2" "$3"; [ "$OUT" = "$1" ] || fail "expected '$1' for '$3', got: $OUT"; }
-calls() { if [ -f "$TMP/curl.args" ]; then wc -l < "$TMP/curl.args" | tr -d ' '; else echo 0; fi; }
+# calls: the number of pulse calls so far
+calls() { if [ -f "$TMP/pcurl.args" ]; then wc -l < "$TMP/pcurl.args" | tr -d ' '; else echo 0; fi; }
 hcalls() { if [ -f "$TMP/hcurl.args" ]; then wc -l < "$TMP/hcurl.args" | tr -d ' '; else echo 0; fi; }
 
 GREEN='0,3,0 66fba163 yellow=feedback,openrouter,testing'
@@ -140,6 +153,12 @@ G='1,0,2 8c9d0e1f red=overpass grey=probe:myguide-web,search'
 silent 200 "$G"
 warns "MyGuide 🔴 rot: overpass (1 rot, 0 gelb, 2 grau)${NL}https://health.example/" 200 "$G"
 
+# each count may have up to 6 digits
+rm -rf "$TMP/state"
+C6='999999,999999,999999 9a8b7c6d red=overpass yellow=feedback grey=search'
+silent 200 "$C6"
+warns "MyGuide 🔴 rot: overpass (999999 rot, 999999 gelb, 999999 grau)${NL}https://health.example/" 200 "$C6"
+
 # anything but one good line with HTTP 200 is no reading: silent, last= and
 # reported= unchanged (failed() drops the failure count after each run, so none
 # of these reaches the "nicht erreichbar" message; §10 tests that below)
@@ -159,6 +178,9 @@ failed 200 "$R2${NL}$R2"
 failed 200 '2,3 4e5f6a7b red=embed,overpass'
 failed 200 '2,3,0 4e5f6a7b red=Embed,overpass'
 failed 200 '2,3,0 4E5F6A7B red=embed,overpass'
+failed 200 '1234567,3,0 0a1b2c3d red=embed yellow=feedback,openrouter,testing'
+failed 200 '1,1234567,0 0a1b2c3d red=embed yellow=feedback,openrouter,testing'
+failed 200 '1,3,1234567 0a1b2c3d red=embed yellow=feedback,openrouter,testing'
 touch "$TMP/curl.fail"
 failed 200 "$R2"
 rm -f "$TMP/curl.fail"
@@ -167,12 +189,15 @@ keep | cmp -s - "$TMP/state.before" || fail "a failed reading changed last= or r
 # the token: never an argument, only in curl's stdin config; never --compressed
 grep -q -- "$TOKEN" "$TMP/curl.args" && fail "token in curl's arguments"
 grep -qx "header = \"Authorization: Bearer $TOKEN\"" "$TMP/curl.stdin" || fail "token config line not exact"
-case $(head -1 "$TMP/curl.args") in "-q "*) ;; *) fail "curl's first argument is not -q" ;; esac
-grep -q -- '--proto =https' "$TMP/curl.args" || fail "no --proto =https"
-grep -q -- '-K -' "$TMP/curl.args" || fail "no -K -"
+# every pulse call, from its own file (an MCP call must not hide a pulse call's missing flag)
+[ -s "$TMP/pcurl.args" ] || fail "no pulse call recorded"
+grep -qv -- '^-q ' "$TMP/pcurl.args" && fail "a pulse call's first argument is not -q"
+grep -qv -- '--proto =https' "$TMP/pcurl.args" && fail "a pulse call without --proto =https"
+grep -qv -- '-K -' "$TMP/pcurl.args" && fail "a pulse call without -K -"
+grep -qv -- '--max-time 10 ' "$TMP/pcurl.args" && fail "a pulse call without --max-time 10"
+grep -qv -- '--max-filesize 8192 ' "$TMP/pcurl.args" && fail "a pulse call without --max-filesize 8192"
+grep -qv -- 'https://pulse.example/pulse' "$TMP/pcurl.args" && fail "a pulse call without the pulse URL"
 grep -q -- '--compressed' "$TMP/curl.args" && fail "--compressed used"
-grep -q -- '--max-time 10' "$TMP/curl.args" || fail "no --max-time 10"
-grep -q -- 'https://pulse.example/pulse' "$TMP/curl.args" || fail "pulse URL not requested"
 
 # no or a malformed token: silent, curl not called
 n=$(calls)
@@ -212,9 +237,33 @@ rm -f "$TMP/mv.fail"
 ls "$TMP/state" | grep -q '^state\.tmp\.' && fail "state.tmp left behind after a failed mv"
 warns "$W1" 200 "$R1"
 
-# an unusable state dir: silent, exit 0
-OUT=$(MYGUIDE_WATCH_STATE_DIR="$TMP/secrets/token/x" $WATCH) || fail "exit code for an unusable state dir"
+# an unusable state dir: silent, exit 0, no stderr
+OUT=$(MYGUIDE_WATCH_STATE_DIR="$TMP/secrets/token/x" $WATCH 2>"$TMP/err") || fail "exit code for an unusable state dir"
 [ -z "$OUT" ] || fail "output for an unusable state dir: $OUT"
+[ ! -s "$TMP/err" ] || fail "stderr for an unusable state dir: $(cat "$TMP/err")"
+
+# no stderr when reading the state fails (a state that is a directory)
+MYGUIDE_WATCH_STATE_DIR="$TMP/dirstate"
+mkdir -p "$TMP/dirstate/state"
+silent 200 "$R1"
+MYGUIDE_WATCH_STATE_DIR="$TMP/state"
+rm -rf "$TMP/dirstate"
+
+# no stderr when writing the state fails: a state dir whose lock opens but whose
+# state.tmp.<pid> is longer than PATH_MAX (4095 on Linux; elsewhere skipped when
+# the name is accepted)
+LONG="$TMP/long"
+while [ $((4086 - ${#LONG})) -gt 250 ]; do LONG="$LONG/$(printf '%0150d' 0 | tr 0 b)"; done
+LONG="$LONG/$(printf "%0$((4086 - ${#LONG} - 1))d" 0 | tr 0 b)"
+mkdir -p "$LONG"
+if ( : > "$LONG/lock" ) 2>/dev/null && ! ( : > "$LONG/state.tmp.1" ) 2>/dev/null; then
+  MYGUIDE_WATCH_STATE_DIR="$LONG"
+  silent 200 "$R1"
+  MYGUIDE_WATCH_STATE_DIR="$TMP/state"
+elif [ "$(uname -s)" = Linux ]; then
+  fail "the too-long state.tmp name was accepted on Linux"
+fi
+rm -rf "$TMP/long"
 
 # a body without its trailing newline is still a reading
 rm -rf "$TMP/state"
@@ -251,10 +300,14 @@ expect_down 'HTTP 502' 502 "$R1"
 expect_down 'HTTP 401' 401 ''
 expect_down 'ungültige Antwort' 200 'garbage'
 expect_down 'ungültige Antwort' 200 "$R1${NL}$R1"
+expect_down 'ungültige Antwort' 200 '1234567,3,0 0a1b2c3d red=overpass yellow=feedback,openrouter,testing'
 touch "$TMP/curl.fail"
 expect_down 'Zeitüberschreitung' 200 "$R1"
 echo 7 > "$TMP/curl.fail"
 expect_down 'keine Verbindung' 200 "$R1"
+# curl exit 63: the answer exceeded --max-filesize
+echo 63 > "$TMP/curl.fail"
+expect_down 'ungültige Antwort' 200 "$R1"
 rm -f "$TMP/curl.fail"
 mv "$TMP/secrets/token" "$TMP/secrets/token.off"
 expect_down 'Token fehlt oder ungültig' 200 "$R1"
@@ -305,6 +358,12 @@ grep -qx 'fail=1' "$STATE" && grep -qx "since=$T0" "$STATE" \
 printf 'last=\nreported=\nfail=7\nsince=\ndown=%s\n' "$((T0 + 120))" > "$STATE"
 at 18
 warns "MyGuide ✅ wieder erreichbar (nicht erreichbar von 10.12. 14:05 bis 10.12. 14:21)${NL}https://health.example/" 200 "$GREEN"
+# last= and reported= that are not comma lists of keys read as empty (a "*" is never globbed)
+printf 'last=overpass,*\nreported=\nfail=0\nsince=\ndown=\n' > "$STATE"
+silent 200 "$R1"
+warns "$W1" 200 "$R1"
+printf 'last=overpass\nreported=overpass,*\nfail=0\nsince=\ndown=\n' > "$STATE"
+warns "$W1" 200 "$R1"
 
 # a failed state write sends nothing; the message comes with the next run (down and back)
 rm -rf "$TMP/state"; at 0
@@ -374,6 +433,21 @@ if command -v jq >/dev/null 2>&1; then
   silent 200 "$R1"
   warns "MyGuide 🔴 rot: overpass (1 rot, 3 gelb)${NL}• Overpass: Daten alt${NL}https://health.example/" 200 "$R1"
 
+  # line and paragraph separators, zero-width and direction marks become spaces too
+  # (U+2028, U+2029, both ends of U+200B-200F, U+202A-202E and U+2066-2069)
+  health_answer '[{"key":"overpass","label":"Overpass","state":"error","value":"v","detail":"a\u2028b\u2029c\u200bd\u200fe\u202af\u202eg\u2066h\u2069i \u200b j"}]'
+  rm -rf "$TMP/state"
+  silent 200 "$R1"
+  warns "MyGuide 🔴 rot: overpass (1 rot, 3 gelb)${NL}• Overpass: v – a b c d e f g h i j${NL}https://health.example/" 200 "$R1"
+
+  # only the first JSON document of the answer counts: each line once
+  health_answer "$TILES"
+  cat "$TMP/hbody" "$TMP/hbody" > "$TMP/hbody.two"
+  "$REAL_MV" "$TMP/hbody.two" "$TMP/hbody"
+  rm -rf "$TMP/state"
+  silent 200 "$R2"
+  warns "MyGuide 🔴 rot: embed, overpass (2 rot, 3 gelb)${NL}• Suche: nicht erreichbar – kein Container${NL}${D_OVERPASS}${NL}https://health.example/" 200 "$R2"
+
   # get_health fails in any way: the warning without detail lines
   no_details() { rm -rf "$TMP/state"; silent 200 "$R1"; warns "$W1" 200 "$R1"; }
   health_answer "$TILES"; printf 500 > "$TMP/hcode"; no_details
@@ -408,6 +482,7 @@ if command -v jq >/dev/null 2>&1; then
   grep -q -- '--proto =https' "$TMP/hcall" || fail "MCP call without --proto =https"
   grep -q -- '-K -' "$TMP/hcall" || fail "MCP call without -K -"
   grep -q -- '--max-time 15' "$TMP/hcall" || fail "MCP call without --max-time 15"
+  grep -q -- '--max-filesize 1000000 ' "$TMP/hcall" || fail "MCP call without --max-filesize 1000000"
   grep -qF -- 'Content-Type: application/json' "$TMP/hcall" || fail "MCP call without Content-Type"
   grep -qF -- 'Accept: application/json, text/event-stream' "$TMP/hcall" || fail "MCP call without Accept"
   grep -qF -- '--data {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_health","arguments":{}}}' \
