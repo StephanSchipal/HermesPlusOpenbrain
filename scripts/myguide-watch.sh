@@ -160,10 +160,11 @@ watch() {
   fi
 
   # never stderr (spec §10.4.1): a failing redirection reports to the stderr of
-  # its enclosing group, so the group's stderr is /dev/null
+  # its enclosing group, so the group's stderr is /dev/null; mv -T: a directory
+  # named state is refused, never filled
   { printf 'last=%s\nreported=%s\nfail=%s\nsince=%s\ndown=%s\n' "$last" "$reported" "$fail" "$since" "$down" \
       > "$state.tmp.$$"; } 2>/dev/null \
-    && mv -f "$state.tmp.$$" "$state" 2>/dev/null || { rm -f "$state.tmp.$$" 2>/dev/null; return 0; }
+    && mv -fT "$state.tmp.$$" "$state" 2>/dev/null || { rm -f "$state.tmp.$$" 2>/dev/null; return 0; }
   [ -n "$message" ] && printf '%s\n' "$message"
   return 0
 }

@@ -242,10 +242,13 @@ OUT=$(MYGUIDE_WATCH_STATE_DIR="$TMP/secrets/token/x" $WATCH 2>"$TMP/err") || fai
 [ -z "$OUT" ] || fail "output for an unusable state dir: $OUT"
 [ ! -s "$TMP/err" ] || fail "stderr for an unusable state dir: $(cat "$TMP/err")"
 
-# no stderr when reading the state fails (a state that is a directory)
+# a state that is a directory: reading it fails without stderr, and it is never
+# filled (mv -fT refuses to move the temp file into it); no state.tmp is left
 MYGUIDE_WATCH_STATE_DIR="$TMP/dirstate"
 mkdir -p "$TMP/dirstate/state"
 silent 200 "$R1"
+[ -z "$(ls -A "$TMP/dirstate/state")" ] || fail "the directory named state was filled: $(ls -A "$TMP/dirstate/state")"
+[ -z "$(find "$TMP/dirstate" -name 'state.tmp.*')" ] || fail "state.tmp left in the state dir"
 MYGUIDE_WATCH_STATE_DIR="$TMP/state"
 rm -rf "$TMP/dirstate"
 
