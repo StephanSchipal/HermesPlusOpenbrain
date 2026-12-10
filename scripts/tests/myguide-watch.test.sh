@@ -1,7 +1,13 @@
 #!/bin/sh
 # myguide-watch.sh: reports a red tile once it is confirmed (two readings in a
-# row) and not yet reported; silent otherwise; the token never in curl's
-# arguments; exit 0 always. Spec 2026-12-08-myguide-on-openbrain-design.md §3, §6.
+# row) and not yet reported, with get_health's line for each red tile; says once
+# when the pulse could not be read five times in a row and once when it can be
+# read again; silent otherwise; the token never in curl's arguments; exit 0
+# always. Spec 2026-12-08-myguide-on-openbrain-design.md §3, §6, §10.
+# The detail cases need jq (the Hermes container has it); without jq they are
+# skipped and the last line says so. Full run on Debian 13 like Hermes:
+#   docker run --rm -v "<repo>:/w:ro" -w /w debian:trixie-slim sh -c \
+#     'apt-get update -qq && apt-get install -y -qq jq >/dev/null && sh scripts/tests/myguide-watch.test.sh'
 set -eu
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -10,15 +16,24 @@ export STUB
 mkdir -p "$TMP/bin" "$TMP/secrets"
 REAL_MV=$(command -v mv)
 
-# stub curl: records its arguments and stdin, prints the canned body, then the
-# HTTP code after a newline (what `-w '\n%{http_code}'` does); fails like a timeout on request
+# stub curl: records its arguments (every call in curl.args, the MCP calls also
+# in hcurl.args) and stdin; answers the MCP URL from hbody/hcode, anything else
+# from body/code, then the HTTP code after a newline (what `-w '\n%{http_code}'`
+# does); while curl.fail (pulse) or hcurl.fail (MCP) exists it exits with the
+# code written in it, 28 (a timeout) when the file is empty
 cat > "$TMP/bin/curl" <<'STUBEOF'
 #!/bin/sh
+p=
+case "$*" in *mcp.example*) p=h ;; esac
 printf '%s\n' "$*" >> "$STUB/curl.args"
-cat > "$STUB/curl.stdin"
-[ -f "$STUB/curl.fail" ] && exit 28
-cat "$STUB/body"
-printf '\n%s' "$(cat "$STUB/code")"
+[ -n "$p" ] && printf '%s\n' "$*" >> "$STUB/hcurl.args"
+cat > "$STUB/${p}curl.stdin"
+if [ -f "$STUB/${p}curl.fail" ]; then
+  rc=$(cat "$STUB/${p}curl.fail")
+  exit "${rc:-28}"
+fi
+cat "$STUB/${p}body"
+printf '\n%s' "$(cat "$STUB/${p}code")"
 STUBEOF
 # stub flock: records its arguments; "held" while $STUB/flock.held exists
 cat > "$TMP/bin/flock" <<'STUBEOF'
@@ -40,9 +55,16 @@ printf '%s\n' "$TOKEN" > "$TMP/secrets/token"
 PATH="$TMP/bin:$PATH"
 export PATH
 export MYGUIDE_PULSE_URL=https://pulse.example/pulse
+export MYGUIDE_MCP_URL=https://mcp.example/mcp
 export MYGUIDE_WATCH_TOKEN_FILE="$TMP/secrets/token"
 export MYGUIDE_WATCH_STATE_DIR="$TMP/state"
 export MYGUIDE_HEALTH_URL=https://health.example/
+export MYGUIDE_WATCH_TZ=UTC
+T0=1796911380   # 10.12.2026 14:03 UTC
+export MYGUIDE_WATCH_NOW=$T0
+# get_health answers 500 until a test sets it: the warnings come without detail lines
+printf 500 > "$TMP/hcode"
+: > "$TMP/hbody"
 WATCH="bash $(pwd)/scripts/myguide-watch.sh"
 NL='
 '
@@ -64,6 +86,7 @@ poll() {
 silent() { poll "$1" "$2"; [ -z "$OUT" ] || fail "expected silence for '$2', got: $OUT"; }
 warns() { poll "$2" "$3"; [ "$OUT" = "$1" ] || fail "expected '$1' for '$3', got: $OUT"; }
 calls() { if [ -f "$TMP/curl.args" ]; then wc -l < "$TMP/curl.args" | tr -d ' '; else echo 0; fi; }
+hcalls() { if [ -f "$TMP/hcurl.args" ]; then wc -l < "$TMP/hcurl.args" | tr -d ' '; else echo 0; fi; }
 
 GREEN='0,3,0 66fba163 yellow=feedback,openrouter,testing'
 R1='1,3,0 0a1b2c3d red=overpass yellow=feedback,openrouter,testing'
@@ -116,21 +139,29 @@ G='1,0,2 8c9d0e1f red=overpass grey=probe:myguide-web,search'
 silent 200 "$G"
 warns "MyGuide 🔴 rot: overpass (1 rot, 0 gelb, 2 grau)${NL}https://health.example/" 200 "$G"
 
-# anything but one good line with HTTP 200 is no reading: silent, state unchanged
-cp "$STATE" "$TMP/state.before"
-silent 401 ''
-silent 401 "$R2"
-silent 502 'error unreachable'
-silent 502 "$R2"
-silent 200 ''
-silent 200 "$R2${NL}$R2"
-silent 200 '2,3 4e5f6a7b red=embed,overpass'
-silent 200 '2,3,0 4e5f6a7b red=Embed,overpass'
-silent 200 '2,3,0 4E5F6A7B red=embed,overpass'
+# anything but one good line with HTTP 200 is no reading: silent, last= and
+# reported= unchanged (failed() drops the failure count after each run, so none
+# of these reaches the "nicht erreichbar" message; §10 tests that below)
+keep() { grep -E '^(last|reported)=' "$STATE"; }
+failed() {
+  silent "$1" "$2"
+  keep > "$TMP/state.keep"
+  "$REAL_MV" "$TMP/state.keep" "$STATE"
+}
+keep > "$TMP/state.before"
+failed 401 ''
+failed 401 "$R2"
+failed 502 'error unreachable'
+failed 502 "$R2"
+failed 200 ''
+failed 200 "$R2${NL}$R2"
+failed 200 '2,3 4e5f6a7b red=embed,overpass'
+failed 200 '2,3,0 4e5f6a7b red=Embed,overpass'
+failed 200 '2,3,0 4E5F6A7B red=embed,overpass'
 touch "$TMP/curl.fail"
-silent 200 "$R2"
+failed 200 "$R2"
 rm -f "$TMP/curl.fail"
-cmp -s "$STATE" "$TMP/state.before" || fail "a failed reading changed the state"
+keep | cmp -s - "$TMP/state.before" || fail "a failed reading changed last= or reported="
 
 # the token: never an argument, only in curl's stdin config; never --compressed
 grep -q -- "$TOKEN" "$TMP/curl.args" && fail "token in curl's arguments"
@@ -189,6 +220,178 @@ rm -rf "$TMP/state"
 RAW=1 silent 200 "$R1"
 RAW=1 warns "$W1" 200 "$R1"
 
+# --- §10.1-10.3: failed readings, "nicht erreichbar", "wieder erreichbar" ---
+at() { MYGUIDE_WATCH_NOW=$((T0 + $1 * 60)); }   # minutes after 14:03
+downmsg() { printf '%s' "MyGuide ⚠️ nicht erreichbar seit 10.12. 14:03 ($1)${NL}https://health.example/"; }
+BACK="MyGuide ✅ wieder erreichbar (nicht erreichbar von 10.12. 14:03 bis 10.12. 14:21)${NL}https://health.example/"
+
+# five failed readings: the fifth sends the message once; the first reading after it says "wieder erreichbar"
+rm -rf "$TMP/state"
+at 0; silent 200 "$GREEN"
+for i in 0 1 2 3; do at "$i"; silent 502 'error unreachable'; done
+grep -qx 'fail=4' "$STATE" || fail "fail count after four: $(cat "$STATE")"
+grep -qx "since=$T0" "$STATE" || fail "since after four: $(cat "$STATE")"
+at 4; warns "$(downmsg 'HTTP 502')" 502 'error unreachable'
+grep -qx "down=$((T0 + 240))" "$STATE" || fail "down not stamped: $(cat "$STATE")"
+at 5; silent 502 'error unreachable'
+at 17; silent 200 ''
+at 18; warns "$BACK" 200 "$GREEN"
+grep -qx 'fail=0' "$STATE" && grep -qx 'since=' "$STATE" && grep -qx 'down=' "$STATE" \
+  || fail "not reset after the back message: $(cat "$STATE")"
+at 19; silent 200 "$GREEN"
+
+# each reason (the fifth reading's)
+expect_down() {  # WHY CODE BODY: five failed readings from no state, all at 14:03
+  rm -rf "$TMP/state"; at 0
+  for i in 1 2 3 4; do silent "$2" "$3"; done
+  warns "$(downmsg "$1")" "$2" "$3"
+}
+expect_down 'HTTP 502' 502 "$R1"
+expect_down 'HTTP 401' 401 ''
+expect_down 'ungültige Antwort' 200 'garbage'
+expect_down 'ungültige Antwort' 200 "$R1${NL}$R1"
+touch "$TMP/curl.fail"
+expect_down 'Zeitüberschreitung' 200 "$R1"
+echo 7 > "$TMP/curl.fail"
+expect_down 'keine Verbindung' 200 "$R1"
+rm -f "$TMP/curl.fail"
+mv "$TMP/secrets/token" "$TMP/secrets/token.off"
+expect_down 'Token fehlt oder ungültig' 200 "$R1"
+printf 'mgmcp_short\n' > "$TMP/secrets/token"
+expect_down 'Token fehlt oder ungültig' 200 "$R1"
+mv "$TMP/secrets/token.off" "$TMP/secrets/token"
+rm -rf "$TMP/state"; at 0
+for i in 1 2 3 4; do silent 502 x; done
+warns "$(downmsg 'HTTP 401')" 401 ''
+
+# fewer than five, then a reading: silent and the count starts again; a failure keeps last= and reported=
+rm -rf "$TMP/state"; at 0
+silent 200 "$R1"
+warns "$W1" 200 "$R1"
+for i in 1 2 3 4; do silent 502 x; done
+grep -qx 'last=overpass' "$STATE" && grep -qx 'reported=overpass' "$STATE" \
+  || fail "a failed reading changed last/reported: $(cat "$STATE")"
+silent 200 "$R1"
+grep -qx 'fail=0' "$STATE" || fail "count not reset: $(cat "$STATE")"
+for i in 1 2 3 4; do silent 502 x; done
+warns "$(downmsg 'HTTP 502')" 502 x
+
+# a held lock counts no failure
+rm -rf "$TMP/state"; at 0
+touch "$TMP/flock.held"
+for i in 1 2 3 4 5 6; do silent 502 x; done
+rm -f "$TMP/flock.held"
+[ ! -f "$STATE" ] || fail "a held lock counted a failure"
+
+# an old two-line state file still works; malformed numbers read as the defaults
+rm -rf "$TMP/state"; mkdir -p "$TMP/state"
+printf 'last=overpass\nreported=\n' > "$STATE"
+warns "$W1" 200 "$R1"
+grep -qx 'fail=0' "$STATE" || fail "no fail= line written: $(cat "$STATE")"
+printf 'last=\nreported=\nfail=x9\nsince=abc\ndown=1e5\n' > "$STATE"
+silent 502 x
+grep -qx 'fail=1' "$STATE" && grep -qx "since=$T0" "$STATE" && grep -qx 'down=' "$STATE" \
+  || fail "malformed values not read as defaults: $(cat "$STATE")"
+# 08 is eight, not an octal error: the ninth failure sends the message
+printf 'last=\nreported=\nfail=08\nsince=%s\ndown=\n' "$T0" > "$STATE"
+warns "$(downmsg 'HTTP 502')" 502 x
+
+# a failed state write sends nothing; the message comes with the next run (down and back)
+rm -rf "$TMP/state"; at 0
+for i in 1 2 3 4; do silent 502 x; done
+touch "$TMP/mv.fail"
+silent 502 x
+rm -f "$TMP/mv.fail"
+grep -qx 'fail=4' "$STATE" || fail "state written although mv failed: $(cat "$STATE")"
+warns "$(downmsg 'HTTP 502')" 502 x
+at 18
+touch "$TMP/mv.fail"
+silent 200 "$GREEN"
+rm -f "$TMP/mv.fail"
+warns "$BACK" 200 "$GREEN"
+
+# the back message and a red warning in one run: back first, one empty line between
+rm -rf "$TMP/state"; at 0
+silent 200 "$R1"
+for i in 1 2 3 4; do silent 502 x; done
+warns "$(downmsg 'HTTP 502')" 502 x
+at 18
+warns "$BACK${NL}${NL}$W1" 200 "$R1"
+
+# --- §10.4: the tiles' details (need jq) ---
+JQ=
+if command -v jq >/dev/null 2>&1; then
+  JQ=1
+  health_answer() {  # TILES: get_health's answer with that tiles list, HTTP 200
+    jq -cn --arg text "{\"tiles\":$1}" \
+      '{jsonrpc:"2.0",id:1,result:{content:[{type:"text",text:$text}],isError:false}}' > "$TMP/hbody"
+    printf 200 > "$TMP/hcode"
+  }
+  TILES='[{"key":"overpass","label":"Overpass","state":"error","value":"Daten alt","extra":"Stand\n01.12.","detail":null},{"key":"feedback","label":"Feedback","state":"warn","value":"3 offen","detail":"0 unbewertet"},{"key":"embed","label":"Suche","state":"error","value":"nicht erreichbar","extra":"","detail":"kein Container"}]'
+  D_OVERPASS='• Overpass: Daten alt · Stand 01.12.'
+
+  # one line per red key, in the pulse's order (embed before overpass), not the tiles' order
+  health_answer "$TILES"
+  rm -rf "$TMP/state"; at 0
+  silent 200 "$R2"
+  warns "MyGuide 🔴 rot: embed, overpass (2 rot, 3 gelb)${NL}• Suche: nicht erreichbar – kein Container${NL}${D_OVERPASS}${NL}https://health.example/" 200 "$R2"
+
+  # a key without a tile gets no line; a missing label is the key; a long line is cut to 199 + "…"
+  # ("• overpass: x – " is 16 characters, so 183 a and the "…" make 200)
+  long=$(printf '%0300d' 0 | tr 0 a)
+  health_answer "[{\"key\":\"overpass\",\"state\":\"error\",\"value\":\"x\",\"detail\":\"$long\"}]"
+  rm -rf "$TMP/state"
+  silent 200 "$R2"
+  warns "MyGuide 🔴 rot: embed, overpass (2 rot, 3 gelb)${NL}• overpass: x – $(printf '%0183d' 0 | tr 0 a)…${NL}https://health.example/" 200 "$R2"
+
+  # control characters become spaces, runs of spaces one
+  health_answer '[{"key":"overpass","label":"Over\tpass","state":"error","value":"1\u0007 2","detail":"a\t\tb  c"}]'
+  rm -rf "$TMP/state"
+  silent 200 "$R1"
+  warns "MyGuide 🔴 rot: overpass (1 rot, 3 gelb)${NL}• Over pass: 1 2 – a b c${NL}https://health.example/" 200 "$R1"
+
+  # get_health fails in any way: the warning without detail lines
+  no_details() { rm -rf "$TMP/state"; silent 200 "$R1"; warns "$W1" 200 "$R1"; }
+  health_answer "$TILES"; printf 500 > "$TMP/hcode"; no_details
+  health_answer "$TILES"; touch "$TMP/hcurl.fail"; no_details; rm -f "$TMP/hcurl.fail"
+  jq -cn --arg text "{\"tiles\":$TILES}" \
+    '{jsonrpc:"2.0",id:1,result:{content:[{type:"text",text:$text}],isError:true}}' > "$TMP/hbody"
+  no_details
+  printf '%s' '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"Unknown tool"}}' > "$TMP/hbody"; no_details
+  printf '%s' '{"jsonrpc"' > "$TMP/hbody"; no_details
+  jq -cn '{jsonrpc:"2.0",id:1,result:{content:[{type:"text",text:"oops"}],isError:false}}' > "$TMP/hbody"; no_details
+  jq -cn '{jsonrpc:"2.0",id:1,result:{content:[{type:"text",text:"{}"}],isError:false}}' > "$TMP/hbody"; no_details
+
+  # get_health only when a red warning is due: not on a silent run, a down or a back message
+  health_answer "$TILES"
+  rm -rf "$TMP/state"; at 0
+  n=$(hcalls)
+  silent 200 "$R1"
+  silent 200 "$GREEN"
+  for i in 1 2 3 4; do silent 502 x; done
+  warns "$(downmsg 'HTTP 502')" 502 x
+  at 18; warns "$BACK" 200 "$GREEN"
+  [ "$(hcalls)" = "$n" ] || fail "get_health called without a red warning"
+  silent 200 "$R1"
+  warns "MyGuide 🔴 rot: overpass (1 rot, 3 gelb)${NL}${D_OVERPASS}${NL}https://health.example/" 200 "$R1"
+  [ "$(hcalls)" = "$((n + 1))" ] || fail "get_health not called exactly once for a red warning"
+
+  # the MCP call: the token only in stdin, the curl rules, the exact body and headers
+  grep -q -- "$TOKEN" "$TMP/hcurl.args" && fail "token in the MCP call's arguments"
+  grep -qx "header = \"Authorization: Bearer $TOKEN\"" "$TMP/hcurl.stdin" || fail "MCP token config line not exact"
+  case $(tail -1 "$TMP/hcurl.args") in "-q "*) ;; *) fail "the MCP call's first argument is not -q" ;; esac
+  tail -1 "$TMP/hcurl.args" > "$TMP/hcall"
+  grep -q -- '--proto =https' "$TMP/hcall" || fail "MCP call without --proto =https"
+  grep -q -- '-K -' "$TMP/hcall" || fail "MCP call without -K -"
+  grep -q -- '--max-time 15' "$TMP/hcall" || fail "MCP call without --max-time 15"
+  grep -qF -- 'Content-Type: application/json' "$TMP/hcall" || fail "MCP call without Content-Type"
+  grep -qF -- 'Accept: application/json, text/event-stream' "$TMP/hcall" || fail "MCP call without Accept"
+  grep -qF -- '--data {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_health","arguments":{}}}' \
+    "$TMP/hcall" || fail "MCP call body not exact"
+  grep -q -- 'https://mcp.example/mcp' "$TMP/hcall" || fail "MCP URL not requested"
+  grep -q -- '--compressed' "$TMP/hcurl.args" && fail "--compressed used for MCP"
+fi
+
 [ -z "$(find "$TMP/state" -name 'state.tmp.*')" ] || fail "state.tmp left under the state dir"
 
-echo "PASS: myguide-watch"
+if [ -n "$JQ" ]; then echo "PASS: myguide-watch"; else echo "PASS: myguide-watch (details skipped: no jq)"; fi
