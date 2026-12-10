@@ -419,3 +419,21 @@ run). Checks:
   nicht“); `docker compose start myguide-dbview` afterwards (yellow for 10 minutes after a start; no all-clear message).
 
 Either way the warning comes after two readings in a row (about 2–3 minutes; the pulse is cached 20 s).
+
+### 10.9 As built (2026-12-10, times UTC)
+
+- **Build:** commits `cfa45bd` (feature), `c8b3677` (tests pinning the 12-digit guard, the `since` fallback, trimmed
+  parts, the curl exit checks), `0ec8d2e` (code review: the pulse checks on their own argument file — with `jq` the
+  MCP calls had hidden a pulse call without `--proto =https` or `-K -` —, no stderr, bounded answers, wider cleaning,
+  §10.4.1), `de2dc89` (`mv -fT`: a directory named `state` is refused, never filled). Spec review and code review
+  passed; every new check was proven by a mutant that fails it. Tests: Git Bash (details skipped, no `jq`) and
+  `debian:trixie-slim` with `jq` 1.7 (the Hermes container's Debian 13 and `jq`).
+- **Merge** `8c27e05`, pushed, pulled on the VPS, installed 13:51; the real job `db617657c164` wrote the five-line
+  state at 13:51:59. A manual run in a test state directory was silent.
+- **Down message:** a wrapper with a 404 path and its own state directory as a one-off job (`--repeat 5`, job
+  `e7caa3fb9c18`): runs 13:53:59–13:56:59 silent, 13:57:59 „MyGuide ⚠️ nicht erreichbar seit 10.12. 14:53 (HTTP
+  404)“ + the link, `last_delivery_error` none; Stephan got it. The job, the wrapper and its state directory removed.
+- **Red with details:** Stephan set the Esri key's „Ablauf“ to 12.12.2026; at 15:53:58 the real job sent „MyGuide 🔴
+  rot: esri_key (1 rot, 3 gelb)“ / „• Esri: 12.12.2026 – Key bis · noch 2 Tage“ / the link. He set the real date
+  back; the state is empty again.
+- **Hermes:** the job's output files (`cron/output/<job>/`) are kept for the last 50 runs only.
