@@ -153,10 +153,17 @@ Spec: [`docs/superpowers/specs/2026-12-08-myguide-on-openbrain-design.md`](docs/
   `scripts/myguide-watch.sh` from this repo, copied to the profile's `scripts/`. It reads MyGuide's `GET /pulse` with
   the agent `agent-watch`'s token (`/opt/data/profiles/openbrain/secrets/myguide-watch.token`, mode 600) and keeps
   its state in `/opt/data/profiles/openbrain/myguide-watch/`. A tile red on two readings in a row and not yet
-  reported → `MyGuide 🔴 rot: <tiles> (<n> rot, <n> gelb)` + the admin link; each tile is confirmed on its own, so a
-  flapping tile cannot hide one that stays red. No model, no cost. Silent otherwise — also when the pulse cannot be
-  read, when nothing is red any more, and when the VPS or Hermes is down. A reported tile is forgotten after two
-  readings without it, so a tile that keeps going red and green for minutes at a time is reported each time.
+  reported → `MyGuide 🔴 rot: <tiles> (<n> rot, <n> gelb)`, one line per red tile from MyGuide's `get_health`
+  (`• <Label>: <value> · <extra> – <detail>`; one JSON-RPC call with the same token, only for a warning; without
+  the lines when that call fails) and the admin link; each tile is confirmed on its own, so a flapping tile cannot
+  hide one that stays red. **Since 2026-12-10** also: five failed readings in a row (no connection, a timeout, an HTTP
+  error, a bad answer, a missing token) → once `MyGuide ⚠️ nicht erreichbar seit <Tag Zeit> (<reason>)`; the first
+  reading after it → once `MyGuide ✅ wieder erreichbar (nicht erreichbar von … bis …)` (Vienna times). No model, no
+  cost. Silent otherwise — a deploy (under five minutes), nothing red any more, and a VPS or Hermes outage (the
+  watcher runs on the same VPS). A reported tile is forgotten after two readings without it, so a tile that keeps
+  going red and green for minutes at a time is reported each time. State lines: `last=`, `reported=`, `fail=`,
+  `since=`, `down=`. Tests: `sh scripts/tests/myguide-watch.test.sh` (without `jq` the detail cases are skipped; the
+  full run in `debian:trixie-slim` with `jq`, command in the test's header).
 - **After a change of the script:** `git pull` in `/root/HermesPlusOpenbrain`, then
   `install -m 755 -o 10000 -g 10000 /root/HermesPlusOpenbrain/scripts/myguide-watch.sh /docker/hermes-agent-7qpk/data/profiles/openbrain/scripts/`.
 - **Tokens** are made and removed only by Stephan in MyGuide's repo on the VPS

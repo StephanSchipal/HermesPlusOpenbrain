@@ -526,8 +526,9 @@ separate repository):
   gekostet?“): the bot sometimes answers without calling one.
 - **Red-tile warning** — the no-agent cron job `myguide-watch` (job `db617657c164`, every minute, agent
   `agent-watch`) runs [`scripts/myguide-watch.sh`](scripts/myguide-watch.sh): it reads MyGuide's `GET /pulse` and sends
-  one WhatsApp message when a Health tile is red on two readings in a row, once per tile — silent otherwise (no
-  all-clear, no "watcher blind" message), no model, no cost. Tested by
+  one WhatsApp message when a Health tile is red on two readings in a row, once per tile, with MyGuide's
+  `get_health` line for each red tile. Since 2026-12-10 also once „nicht erreichbar“ after five minutes without a
+  reading and once „wieder erreichbar“ after it. Silent otherwise (no all-clear), no model, no cost. Tested by
   [`scripts/tests/myguide-watch.test.sh`](scripts/tests/myguide-watch.test.sh).
 - **Checked 2026-12-08:** the bot reconnects by itself after a `myguide-mcp` recreate, and the include list survives
   a container restart.
