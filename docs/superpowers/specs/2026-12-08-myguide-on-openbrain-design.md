@@ -130,7 +130,7 @@ https://myguide-admin.srv1608402.hstgr.cloud/
 
 All red keys of `R` in the API's order; the counts from the line; `, N grau` only when the grey count is above 0.
 
-### 3.3 What it does not do (Stephan's choice, 2026-12-08)
+### 3.3 What it does not do (Stephan's choice, 2026-12-08; changed by §10 on 2026-12-10)
 
 No all-clear message, no "pulse unreadable" message, no hourly repeat. **Limits:** the watcher runs on the same VPS —
 a VPS or Hermes outage, a broken WhatsApp link or an unreadable pulse stays silent.
@@ -208,7 +208,8 @@ prints a canned body and HTTP code from files and records its arguments and stdi
 - Narrowing the WhatsApp bot's own tools (terminal, code execution, Docker socket) — a real, older risk (it reads web
   pages); a separate task.
 - A separate `myguide` Hermes profile (no WhatsApp possible, §1).
-- An all-clear, "pulse unreadable" or repeat message; yellow tiles; any write access to MyGuide.
+- An all-clear or repeat message; yellow tiles; any write access to MyGuide. (The "pulse unreadable" message and
+  the tiles' details came with §10 on 2026-12-10.)
 
 ## 9. As built (2026-12-08, times UTC)
 
@@ -241,3 +242,159 @@ prints a canned body and HTTP code from files and records its arguments and stdi
   `gateway-openbrain` started and again 2 minutes later; `mcp list` `myguide … 14 selected ✓ enabled`; the cron job ran
   `ok`; 7 `buzz-acp` processes before and after; WhatsApp `connected`; the watcher's state file 45 s old.
 - **Clean-up:** `config.yaml.bak-myguide` deleted after these checks.
+
+## 10. Round 2 (2026-12-10): "nicht erreichbar" and the tiles' details
+
+Stephan, 2026-12-10: when the connection to MyGuide is down the watcher should say so, and a red warning should carry
+what `get_health` says about the red tiles. This changes §3.3 (a "pulse unreadable" message is now sent) and keeps
+everything else of §3: the job, the confirm rule, the lock, the token handling and the red message's first and last
+line.
+
+### 10.1 A failed reading
+
+A run that cannot make a reading counts one **failed reading**, with a reason:
+
+| What happened | Reason in the message |
+|---|---|
+| the token file missing, unreadable or not `^mgmcp_[0-9a-f]{64}$` | `Token fehlt oder ungültig` |
+| curl exit 28 | `Zeitüberschreitung` |
+| any other curl exit other than 0 | `keine Verbindung` |
+| an HTTP code other than 200 | `HTTP <code>` (e.g. `HTTP 502`, `HTTP 401`) |
+| HTTP 200 but not ONE line of the pulse's shape | `ungültige Antwort` |
+
+Not counted (the run ends silently with the state untouched, as before): a held lock and an unusable state
+directory. A failed reading never touches `last` or `reported`: two readings "in a row" still means two successful
+ones.
+
+### 10.2 The state file
+
+Three more lines beside `last=` and `reported=` (any order; a missing or malformed value reads as the default, so the
+old two-line file works):
+
+| Line | Meaning | Default |
+|---|---|---|
+| `fail=<n>` | failed readings in a row | `0` |
+| `since=<epoch>` | the time of the first of them | empty |
+| `down=<epoch>` | when the "nicht erreichbar" message was sent | empty |
+
+The values must be `^[0-9]+$`; anything else reads as the default. The file is still written through a temp file and
+`mv` before anything is printed; a failed write prints nothing.
+
+### 10.3 The rules
+
+- **A failed reading:** `fail` + 1; `since` = now when it was empty. When `fail` reaches **5** (`FAIL_AFTER`, about
+  five minutes at one run a minute) and `down` is empty: `down` = now and the message
+
+  ```
+  MyGuide ⚠️ nicht erreichbar seit 10.12. 14:03 (HTTP 502)
+  https://myguide-admin.srv1608402.hstgr.cloud/
+  ```
+
+  with `since` as the time and the reason of THIS reading. Later failed readings are silent (one message per outage).
+- **A reading after failed ones:** when `down` is set, first the message
+
+  ```
+  MyGuide ✅ wieder erreichbar (nicht erreichbar von 10.12. 14:03 bis 10.12. 14:21)
+  https://myguide-admin.srv1608402.hstgr.cloud/
+  ```
+
+  with `since` and now. Then (also when `down` was empty: fewer than 5 failures stay silent) `fail` = 0, `since` and
+  `down` empty, and the reading is judged by §3.2 step 5 as before. A red warning of the same run follows the back
+  message after one empty line, both complete with their link.
+- **Times** are Europe/Vienna, `%d.%m. %H:%M` (`date -d @<epoch>`). Two settings for the tests:
+  `MYGUIDE_WATCH_TZ` (default `Europe/Vienna`) and `MYGUIDE_WATCH_NOW` (an epoch; default: the clock).
+- A deploy of MyGuide (seconds to a minute without the pulse) stays silent. A VPS or Hermes outage still sends
+  nothing: the watcher runs on the same VPS (§3.3).
+
+### 10.4 The tiles' details in a red warning
+
+When a red warning is due (and only then), the script asks MyGuide's MCP server for `get_health`: ONE JSON-RPC call,
+the same token through curl's config on stdin, the same curl rules as the pulse (`-q` first, `--proto =https`, never
+`--compressed`), `--max-time 15`:
+
+```
+POST $MYGUIDE_MCP_URL   (default https://myguide-mcp.srv1608402.hstgr.cloud/mcp)
+Content-Type: application/json
+Accept: application/json, text/event-stream
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_health","arguments":{}}}
+```
+
+(The server is stateless Streamable HTTP with JSON answers: no `initialize` is needed; checked from the container on
+2026-12-10.) Only an HTTP 200 whose JSON has `result.isError` not `true` and `result.content[0].text` holding JSON
+with a `tiles` list counts; `jq` reads it. For each key of `R`, in the pulse's order, the tile with that key gives
+one line:
+
+```
+• <label>: <value>[ · <extra>][ – <detail>]
+```
+
+`label` falls back to the key; `extra` and `detail` only when they are non-empty strings; every control character
+(also the line break in `extra`) becomes one space and runs of spaces become one; a line longer than 200 characters is
+cut to 199 and `…`. A key whose tile is missing gives no line. The lines go between the message's first line and the
+link:
+
+```
+MyGuide 🔴 rot: containers (1 rot, 3 gelb)
+• Container: 12 / 13 laufen – myguide-dbview läuft nicht
+https://myguide-admin.srv1608402.hstgr.cloud/
+```
+
+Anything else — curl fails, another HTTP code, an error answer, broken JSON, no `jq` — sends the warning without
+detail lines, as before. A failed `get_health` is no failed reading (the pulse was read). Each red warning writes one
+more `admin.agent_read` row (route `health`, by `agent-watch`) in MyGuide's audit log.
+
+### 10.5 Security and privacy
+
+The token rules of §3.2 hold for both calls (never an argument; a test checks both). The message now also carries the
+red tiles' German labels, values, extras and details. They are the same data `get_health` gives the bot (§4): counts,
+states, service names, dates, codes; MyGuide's MCP contract leaves out the Live-Talks tile's detail, the only one that
+names users. They go to the WhatsApp self-chat only; the watcher still has no model.
+
+### 10.6 Tests (added to `scripts/tests/myguide-watch.test.sh`)
+
+The curl stub answers by URL: the pulse URL from `body` / `code` (as before), the MCP URL from `hbody` / `hcode`; a
+file `curl.fail` (pulse) or `hcurl.fail` (MCP) makes it exit with the code written in it (28 when empty). The tests run
+with `MYGUIDE_WATCH_TZ=UTC` and a fixed `MYGUIDE_WATCH_NOW`.
+
+- four failed readings → silent; the fifth → the "nicht erreichbar" message with the first failure's time and the
+  fifth's reason; a sixth → silent; the next reading → the back message with both times; the one after → silent;
+- each reason: no token file, a malformed token, curl exit 28, curl exit 7, HTTP 502, HTTP 401, a malformed line;
+- three failed readings, then a reading → silent, `fail=0`; the next streak needs five again;
+- a held lock and an unusable state directory count no failure;
+- a failed reading leaves `last=` and `reported=` unchanged;
+- an old two-line state file still works; malformed `fail=` / `since=` / `down=` read as defaults;
+- a failed state write: no message (also for the down and back messages), the warning comes with the next run;
+- the back message and a red warning in one run: both, back first, one empty line between;
+- details: the red warning gets one `•` line per red key in the pulse's order (label, value, extra with its line break
+  as a space, detail); a key without a tile gets none; a label missing → the key; a line over 200 characters is cut
+  with `…`; control characters become spaces;
+- details fail → the warning without them: HTTP 500, curl exit 28, `isError: true`, a JSON-RPC `error`, broken JSON,
+  `text` not JSON, no `tiles`;
+- `get_health` is called only when a red warning is due: never on a silent run, a down or a back message;
+- the MCP call: the token only in stdin (never an argument), `-q` first, `--proto =https`, `--max-time 15`, the exact
+  JSON body, both headers, the MCP URL, no `--compressed`;
+- every existing test keeps passing, except "a failed reading leaves the state file unchanged", which now checks
+  `last=` and `reported=` only.
+
+### 10.7 Rollout
+
+Stephan's go → merge, push, `git pull` in `/root/HermesPlusOpenbrain`, then `install -m 755 -o 10000 -g 10000
+scripts/myguide-watch.sh` into the profile's `scripts/` (the job `db617657c164` stays; it reads the file at every
+run). Checks:
+
+1. one manual run as `hermes` with a test state directory → silent, state file with the new lines; removed;
+2. the down message through WhatsApp: a wrapper script `myguide-watch-downtest.sh` in the profile's `scripts/` that
+   sets `MYGUIDE_PULSE_URL` to a path the MCP host answers 404 and its own state directory, then runs the real
+   script; a one-off job (`--repeat 5`, every minute, no-agent, the same delivery) → Stephan gets ONE "nicht
+   erreichbar … (HTTP 404)" message after the fifth run; the wrapper, its job and its state directory removed;
+3. a red tile with details through WhatsApp (Stephan, §10.8): the Esri key's „Ablauf“ set to tomorrow on the Kosten
+   page → within about 3 minutes one red warning with the line „• Esri: …“; the real date back.
+
+### 10.8 How to make a tile red for a test
+
+- **Esri key (recommended):** Kosten → „Guthaben der Anbieter“ → row Esri → „Ablauf“ = tomorrow → save: the Esri
+  tile is red (7 days or less before the date). Then the real date again (each save is a `provider_keys` version).
+- **A container:** `docker compose stop myguide-dbview` in `/root/myguide` → the Container tile is red („läuft
+  nicht“); `docker compose start myguide-dbview` afterwards (yellow for 10 minutes after a start; no all-clear message).
+
+Either way the warning comes after two readings in a row (about 2–3 minutes; the pulse is cached 20 s).
